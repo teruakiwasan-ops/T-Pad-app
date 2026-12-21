@@ -87,7 +87,7 @@
   <script>
     if ('serviceWorker' in navigator) {
       const swCode = `
-        const CACHE_NAME = 't-pad-classic-v5-master-meter';
+        const CACHE_NAME = 't-pad-classic-v6-page-names';
         const URLS_TO_CACHE = [ './', './app.html' ];
         self.addEventListener('install', (e) => { 
           self.skipWaiting(); 
@@ -141,26 +141,25 @@
     const Repeat = (p) => <Icon {...p}><polyline points="17 1 21 5 17 9"></polyline><path d="M3 11V9a4 4 0 0 1 4-4h14"></path><polyline points="7 23 3 19 7 15"></polyline><path d="M21 13v2a4 4 0 0 1-4 4H3"></path></Icon>;
     const Grid = (p) => <Icon {...p}><rect x="3" y="3" width="7" height="7"></rect><rect x="14" y="3" width="7" height="7"></rect><rect x="14" y="14" width="7" height="7"></rect><rect x="3" y="14" width="7" height="7"></rect></Icon>;
     const Play = (p) => <Icon {...p}><polygon points="5 3 19 12 5 21 5 3"></polygon></Icon>;
+    const Pause = (p) => <Icon {...p}><rect x="6" y="4" width="4" height="16"></rect><rect x="14" y="4" width="4" height="16"></rect></Icon>;
     const Square = (p) => <Icon {...p}><rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect></Icon>;
     const Timer = (p) => <Icon {...p}><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></Icon>;
     const ArrowDown = (p) => <Icon {...p}><line x1="12" y1="5" x2="12" y2="19"></line><polyline points="19 12 12 19 5 12"></polyline></Icon>;
     const BookOpen = (p) => <Icon {...p}><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"></path><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"></path></Icon>;
     const Sliders = (p) => <Icon {...p}><line x1="4" y1="21" x2="4" y2="14"></line><line x1="4" y1="10" x2="4" y2="3"></line><line x1="12" y1="21" x2="12" y2="12"></line><line x1="12" y1="8" x2="12" y2="3"></line><line x1="20" y1="21" x2="20" y2="16"></line><line x1="20" y1="12" x2="20" y2="3"></line><line x1="1" y1="14" x2="7" y2="14"></line><line x1="9" y1="8" x2="15" y2="8"></line><line x1="17" y1="16" x2="23" y2="16"></line></Icon>;
+    const ListMusic = (p) => <Icon {...p}><path d="M21 15V6"/><path d="M18.5 18a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5Z"/><path d="M12 12H3"/><path d="M16 6H3"/><path d="M12 18H3"/></Icon>;
+    const SkipForward = (p) => <Icon {...p}><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/></Icon>;
+    const Plus = (p) => <Icon {...p}><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></Icon>;
+    const ChevronUp = (p) => <Icon {...p}><polyline points="18 15 12 9 6 15"/></Icon>;
+    const ChevronDown = (p) => <Icon {...p}><polyline points="6 9 12 15 18 9"/></Icon>;
 
     // --- Math Helpers for Fader LOG curve ---
-    // UI Slider range: 0 to 100
-    // 0 -> -60dB (0 Gain)
-    // 80 -> 0dB (1.0 Gain)  <- User requested 0dB to be shifted right
-    // 100 -> +12dB (~3.98 Gain)
-    
     const sliderToGain = (s) => {
       if (s <= 0) return 0;
       if (s <= 80) {
-        // 0-80 maps to -60dB ~ 0dB
         const db = (s / 80) * 60 - 60;
         return Math.pow(10, db / 20);
       } else {
-        // 80-100 maps to 0dB ~ +12dB
         const db = ((s - 80) / 20) * 12;
         return Math.pow(10, db / 20);
       }
@@ -178,6 +177,11 @@
     };
 
     // --- Constants ---
+    const TOTAL_PAGES = 4;
+    const PADS_PER_PAGE_MAX = 20;
+    const TOTAL_PADS = TOTAL_PAGES * PADS_PER_PAGE_MAX;
+    const DEFAULT_PAGE_NAMES = ['Page 1', 'Page 2', 'Page 3', 'Page 4'];
+
     const KEY_MAP = [
       '1', '2', '3', '4', '5', '6', '7', '8', '9', '0',
       'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p'
@@ -190,17 +194,20 @@
     ];
     const FADE_DURATIONS = [0.5, 1.0, 2.0, 3.0];
 
-    const generatePads = (count) => Array.from({ length: count }, (_, i) => ({
-      id: i, 
-      keyTrigger: KEY_MAP[i], 
-      name: `Pad ${i + 1}`, 
-      color: COLORS[i % COLORS.length],
-      buffer: null, blob: null, url: null, 
-      settings: { 
-        start: 0, end: 1, fadeIn: 0, fadeOut: 0, volume: 1, loop: false,
-        enableTrigger: false, triggerTime: '' 
-      }
-    }));
+    const generatePads = (count = TOTAL_PADS) => Array.from({ length: count }, (_, i) => {
+      const localIdx = i % PADS_PER_PAGE_MAX;
+      return {
+        id: i, 
+        keyTrigger: KEY_MAP[localIdx], 
+        name: `Pad ${localIdx + 1}`, 
+        color: COLORS[localIdx % COLORS.length],
+        buffer: null, blob: null, url: null, 
+        settings: { 
+          start: 0, end: 1, fadeIn: 0, fadeOut: 0, volume: 1, loop: false,
+          enableTrigger: false, triggerTime: '' 
+        }
+      };
+    });
 
     const formatDuration = (seconds) => {
       if (!seconds && seconds !== 0) return "--";
@@ -210,8 +217,12 @@
     function SoundBoardApp() {
       const [audioCtx, setAudioCtx] = useState(null);
       const [padCount, setPadCount] = useState(10); 
-      const [pads, setPads] = useState(generatePads(10));
+      const [currentPage, setCurrentPage] = useState(0);
+      const [pageNames, setPageNames] = useState(DEFAULT_PAGE_NAMES);
+      const [editingPageIdx, setEditingPageIdx] = useState(null);
+      const [pads, setPads] = useState(generatePads(TOTAL_PADS));
       const [playingPads, setPlayingPads] = useState({}); 
+      const [pausedPads, setPausedPads] = useState({}); 
       const [editingPadId, setEditingPadId] = useState(null);
       const [isReady, setIsReady] = useState(false);
       const [isLoadingData, setIsLoadingData] = useState(true);
@@ -227,10 +238,25 @@
       const [showManual, setShowManual] = useState(false);
       const [showPadFaders, setShowPadFaders] = useState(false);
 
+      // --- Playlist State ---
+      const [showPlaylist, setShowPlaylist] = useState(false);
+      const [playlist, setPlaylist] = useState([]); // Array of pad IDs
+      const [isPlaylistPlaying, setIsPlaylistPlaying] = useState(false);
+      const [isPlaylistPaused, setIsPlaylistPaused] = useState(false);
+      const [playlistIndex, setPlaylistIndex] = useState(0);
+      const [playlistLoop, setPlaylistLoop] = useState(false);
+
       const activeAudioNodes = useRef({});
       const fileInputRefs = useRef([]);
       const projectInputRef = useRef(null);
       const padsRef = useRef(pads); 
+      const playingPadsRef = useRef(playingPads);
+      const pausedPadsRef = useRef(pausedPads);
+      const playlistRef = useRef(playlist);
+      const isPlaylistPlayingRef = useRef(isPlaylistPlaying);
+      const isPlaylistPausedRef = useRef(isPlaylistPaused);
+      const playlistIndexRef = useRef(playlistIndex);
+      const playlistLoopRef = useRef(playlistLoop);
       
       // Meter & Routing nodes
       const masterGainRef = useRef(null);
@@ -240,9 +266,36 @@
       const prevLevelsRef = useRef([0, 0]);
       const meterAnimationRef = useRef(null);
 
-      useEffect(() => {
-        padsRef.current = pads;
-      }, [pads]);
+      useEffect(() => { padsRef.current = pads; }, [pads]);
+      useEffect(() => { playingPadsRef.current = playingPads; }, [playingPads]);
+      useEffect(() => { pausedPadsRef.current = pausedPads; }, [pausedPads]);
+      useEffect(() => { playlistRef.current = playlist; }, [playlist]);
+      useEffect(() => { isPlaylistPlayingRef.current = isPlaylistPlaying; }, [isPlaylistPlaying]);
+      useEffect(() => { isPlaylistPausedRef.current = isPlaylistPaused; }, [isPlaylistPaused]);
+      useEffect(() => { playlistIndexRef.current = playlistIndex; }, [playlistIndex]);
+      useEffect(() => { playlistLoopRef.current = playlistLoop; }, [playlistLoop]);
+
+      // Page Name Update Helper
+      const handlePageNameChange = (idx, value) => {
+        setPageNames(prev => {
+          const next = [...prev];
+          next[idx] = value;
+          return next;
+        });
+      };
+
+      const finishPageNameEdit = (idx) => {
+        setPageNames(prev => {
+          const next = [...prev];
+          if (!next[idx] || !next[idx].trim()) {
+            next[idx] = DEFAULT_PAGE_NAMES[idx];
+          } else {
+            next[idx] = next[idx].trim();
+          }
+          return next;
+        });
+        setEditingPageIdx(null);
+      };
 
       // Clock & Timer Logic
       useEffect(() => {
@@ -345,12 +398,20 @@
             if (savedDur) setGlobalFadeDuration(savedDur);
             const savedPlaybackMode = await idbKeyval.get('playbackMode');
             if (savedPlaybackMode) setPlaybackMode(savedPlaybackMode);
+            const savedPlaylist = await idbKeyval.get('playlist');
+            if (Array.isArray(savedPlaylist)) setPlaylist(savedPlaylist);
+            const savedPlaylistLoop = await idbKeyval.get('playlistLoop');
+            if (typeof savedPlaylistLoop === 'boolean') setPlaylistLoop(savedPlaylistLoop);
+            const savedPageNames = await idbKeyval.get('pageNames');
+            if (Array.isArray(savedPageNames) && savedPageNames.length === TOTAL_PAGES) {
+              setPageNames(savedPageNames);
+            }
             
             const savedPadCount = await idbKeyval.get('padCount');
             const currentCount = savedPadCount || 10;
             setPadCount(currentCount);
-            const loadedPads = generatePads(currentCount);
-            for (let i = 0; i < currentCount; i++) {
+            const loadedPads = generatePads(TOTAL_PADS);
+            for (let i = 0; i < TOTAL_PADS; i++) {
               const data = await idbKeyval.get(`pad_${i}`);
               if (data) {
                 const settings = { 
@@ -359,6 +420,8 @@
                 loadedPads[i] = { 
                   ...loadedPads[i], 
                   ...data, 
+                  id: i,
+                  keyTrigger: KEY_MAP[i % PADS_PER_PAGE_MAX],
                   settings, 
                   buffer: null, 
                   url: data.blob ? URL.createObjectURL(data.blob) : null 
@@ -367,7 +430,7 @@
               }
             }
             if (hasData) setPads(loadedPads);
-            else setPads(generatePads(currentCount)); 
+            else setPads(generatePads(TOTAL_PADS)); 
           } catch (e) { console.error(e); } finally { setIsLoadingData(false); }
         };
         loadPads();
@@ -381,42 +444,12 @@
         const newCount = padCount === 10 ? 20 : 10;
         setPadCount(newCount);
         await idbKeyval.set('padCount', newCount);
-        setPads(prev => {
-          const newPads = generatePads(newCount);
-          for (let i = 0; i < Math.min(prev.length, newCount); i++) {
-            newPads[i] = { ...prev[i], id: i, keyTrigger: KEY_MAP[i], color: COLORS[i] };
-            newPads[i].name = prev[i].name;
-            newPads[i].buffer = prev[i].buffer;
-            newPads[i].blob = prev[i].blob;
-            newPads[i].url = prev[i].url;
-            newPads[i].settings = prev[i].settings;
-          }
-          if (newCount > prev.length) { loadExtraPads(newPads, prev.length, newCount); }
-          return newPads;
-        });
-      };
-
-      const loadExtraPads = async (currentPadsArray, start, end) => {
-         const newPads = [...currentPadsArray];
-         let updated = false;
-         for (let i = start; i < end; i++) {
-            const data = await idbKeyval.get(`pad_${i}`);
-            if (data) {
-               const settings = { loop: false, enableTrigger: false, triggerTime: '', ...data.settings };
-               newPads[i] = { ...newPads[i], ...data, settings, buffer: null, url: data.blob ? URL.createObjectURL(data.blob) : null };
-               if (audioCtx && data.blob) {
-                  try {
-                    const ab = await data.blob.arrayBuffer();
-                    newPads[i].buffer = await audioCtx.decodeAudioData(ab);
-                  } catch(e) {}
-               }
-               updated = true;
-            }
-         }
-         if (updated) setPads(newPads);
       };
 
       const stopPad = useCallback((padId, mode = 'CUT', duration = 0) => {
+        if (pausedPadsRef.current[padId]) {
+          setPausedPads(prev => { const n = { ...prev }; delete n[padId]; return n; });
+        }
         const nodes = activeAudioNodes.current[padId];
         if (!nodes || !audioCtx) return;
         try {
@@ -437,6 +470,49 @@
         } catch (e) { console.error(e); }
       }, [audioCtx, stopMode, globalFadeDuration]);
 
+      const pausePad = useCallback((padId) => {
+        const nodes = activeAudioNodes.current[padId];
+        const playingInfo = playingPadsRef.current[padId];
+        if (!nodes || !playingInfo || !audioCtx) return;
+        try {
+          const { source, gain, fromPlaylist } = nodes;
+          if (nodes.isStopping) return;
+          nodes.isStopping = true;
+          nodes.isPausing = true;
+
+          const now = audioCtx.currentTime;
+          let elapsed = (playingInfo.offset || 0) + (now - playingInfo.startTime);
+          if (playingInfo.loop && playingInfo.duration > 0) {
+            elapsed = elapsed % playingInfo.duration;
+          } else {
+            elapsed = Math.min(playingInfo.duration, Math.max(0, elapsed));
+          }
+
+          const fadeTime = 0.02;
+          gain.gain.cancelScheduledValues(now);
+          gain.gain.setValueAtTime(gain.gain.value, now);
+          gain.gain.linearRampToValueAtTime(0, now + fadeTime);
+          source.stop(now + fadeTime);
+
+          delete activeAudioNodes.current[padId];
+          setPlayingPads(prev => { const n = { ...prev }; delete n[padId]; return n; });
+          setPausedPads(prev => ({
+            ...prev,
+            [padId]: {
+              elapsed,
+              duration: playingInfo.duration,
+              loop: playingInfo.loop,
+              fromPlaylist: !!fromPlaylist
+            }
+          }));
+
+          if (fromPlaylist && isPlaylistPlayingRef.current) {
+            setIsPlaylistPaused(true);
+            isPlaylistPausedRef.current = true;
+          }
+        } catch (e) { console.error(e); }
+      }, [audioCtx]);
+
       const requestDelete = (padId) => { setConfirmDeleteId(padId); };
 
       const executeDelete = async () => {
@@ -449,11 +525,14 @@
            delete activeAudioNodes.current[padId];
            setPlayingPads(prev => { const n = { ...prev }; delete n[padId]; return n; });
         }
+        setPausedPads(prev => { const n = { ...prev }; delete n[padId]; return n; });
         setPads(prev => {
           const newPads = [...prev];
-          newPads[padId] = { id: padId, keyTrigger: KEY_MAP[padId], name: `Pad ${padId + 1}`, color: COLORS[padId], buffer: null, blob: null, url: null, settings: { start: 0, end: 1, fadeIn: 0, fadeOut: 0, volume: 1, loop: false, enableTrigger: false, triggerTime: '' } };
+          const localIdx = padId % PADS_PER_PAGE_MAX;
+          newPads[padId] = { id: padId, keyTrigger: KEY_MAP[localIdx], name: `Pad ${localIdx + 1}`, color: COLORS[localIdx % COLORS.length], buffer: null, blob: null, url: null, settings: { start: 0, end: 1, fadeIn: 0, fadeOut: 0, volume: 1, loop: false, enableTrigger: false, triggerTime: '' } };
           return newPads;
         });
+        setPlaylist(prev => prev.filter(id => id !== padId));
         try { await idbKeyval.del(`pad_${padId}`); } catch (e) { console.error(e); }
       };
 
@@ -480,6 +559,9 @@
       useEffect(() => { idbKeyval.set('stopMode', stopMode); }, [stopMode]);
       useEffect(() => { idbKeyval.set('globalFadeDuration', globalFadeDuration); }, [globalFadeDuration]);
       useEffect(() => { idbKeyval.set('playbackMode', playbackMode); }, [playbackMode]);
+      useEffect(() => { idbKeyval.set('playlist', playlist); }, [playlist]);
+      useEffect(() => { idbKeyval.set('playlistLoop', playlistLoop); }, [playlistLoop]);
+      useEffect(() => { idbKeyval.set('pageNames', pageNames); }, [pageNames]);
 
       const handleExportProject = async () => {
         if (!isReady) return; 
@@ -488,6 +570,7 @@
           const zip = new JSZip();
           const metadata = { 
             startMode, stopMode, globalFadeDuration, playbackMode, 
+            playlist, playlistLoop, pageNames,
             padCount, timestamp: new Date().toISOString(), pads: [] 
           };
           pads.forEach((pad, idx) => {
@@ -534,16 +617,42 @@
           else if (metadata.crossfadeDuration) setGlobalFadeDuration(metadata.crossfadeDuration);
 
           if (metadata.playbackMode) setPlaybackMode(metadata.playbackMode);
+          if (Array.isArray(metadata.playlist)) setPlaylist(metadata.playlist);
+          if (typeof metadata.playlistLoop === 'boolean') setPlaylistLoop(metadata.playlistLoop);
+          if (Array.isArray(metadata.pageNames) && metadata.pageNames.length === TOTAL_PAGES) {
+            setPageNames(metadata.pageNames);
+          } else {
+            setPageNames(DEFAULT_PAGE_NAMES);
+          }
 
           const count = metadata.padCount || 10;
           setPadCount(count);
           await idbKeyval.set('padCount', count);
-          const newPads = generatePads(count);
+          const newPads = generatePads(TOTAL_PADS);
           const ctx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
-          if (!audioCtx) setAudioCtx(ctx);
+          if (!audioCtx) {
+            setAudioCtx(ctx);
+            const masterGain = ctx.createGain();
+            masterGain.connect(ctx.destination);
+            masterGainRef.current = masterGain;
+
+            const splitter = ctx.createChannelSplitter(2);
+            masterGain.connect(splitter);
+            
+            const analyserL = ctx.createAnalyser();
+            const analyserR = ctx.createAnalyser();
+            analyserL.fftSize = 256;
+            analyserR.fftSize = 256;
+            splitter.connect(analyserL, 0);
+            splitter.connect(analyserR, 1);
+            analyzersRef.current = { L: analyserL, R: analyserR };
+          }
+          for (let i = 0; i < TOTAL_PADS; i++) {
+            await idbKeyval.del(`pad_${i}`);
+          }
           await Promise.all(metadata.pads.map(async (padMeta) => {
             const index = padMeta.id;
-            if (index >= 0 && index < count) {
+            if (index >= 0 && index < TOTAL_PADS) {
               const settings = { loop: false, enableTrigger: false, triggerTime: '', ...padMeta.settings };
               newPads[index] = { ...newPads[index], name: padMeta.name, settings };
               if (padMeta.hasAudio && padMeta.fileName) {
@@ -554,10 +663,11 @@
                 newPads[index].buffer = audioBuffer;
                 newPads[index].url = URL.createObjectURL(audioBlob);
                 await savePadToDb(newPads[index], index); 
-              } else { await idbKeyval.del(`pad_${index}`); }
+              }
             }
           }));
           setPads(newPads);
+          setCurrentPage(0);
           if (!isReady) setIsReady(true);
           if (ctx.state === 'suspended') ctx.resume();
         } catch (err) { console.error(err); } finally { setIsProcessing(false); e.target.value = null; }
@@ -603,72 +713,222 @@
         }
       };
 
-      const triggerPad = useCallback((padId) => {
+      const triggerPad = useCallback((padId, fromPlaylist = false, resumeOffset = 0) => {
         if (isEditMode) return;
         const pad = padsRef.current[padId]; 
         if (!pad || !pad.buffer || !audioCtx || !masterGainRef.current) return;
         
         const now = audioCtx.currentTime;
         
-        if (activeAudioNodes.current[padId]) { 
+        if (!fromPlaylist && activeAudioNodes.current[padId]) { 
            stopPad(padId); 
            return; 
         }
         
-        if (playbackMode === 'SWITCH') {
+        if (fromPlaylist || playbackMode === 'SWITCH') {
             Object.keys(activeAudioNodes.current).forEach((activeId) => {
-              if (parseInt(activeId) !== padId) stopPad(parseInt(activeId));
+              if (fromPlaylist || parseInt(activeId) !== padId) stopPad(parseInt(activeId));
+            });
+            setPausedPads(prev => {
+              const next = {};
+              if (!fromPlaylist && prev[padId]) next[padId] = prev[padId];
+              return next;
             });
         }
+
+        setPausedPads(prev => {
+          if (!prev[padId]) return prev;
+          const n = { ...prev };
+          delete n[padId];
+          return n;
+        });
         
+        const shouldLoop = fromPlaylist ? false : pad.settings.loop;
         const source = audioCtx.createBufferSource();
         source.buffer = pad.buffer;
-        source.loop = pad.settings.loop;
+        source.loop = shouldLoop;
         const gainNode = audioCtx.createGain();
         source.connect(gainNode);
         gainNode.connect(masterGainRef.current);
         
         const totalDuration = pad.buffer.duration;
-        const startTime = pad.settings.start * totalDuration;
+        const baseStartTime = pad.settings.start * totalDuration;
         const endTime = pad.settings.end * totalDuration;
-        const playDuration = Math.max(0, endTime - startTime);
+        const playDuration = Math.max(0, endTime - baseStartTime);
         
+        const actualOffset = resumeOffset > 0 ? Math.min(playDuration, Math.max(0, resumeOffset)) : 0;
+        const actualStartTime = baseStartTime + actualOffset;
+        const remainingDuration = Math.max(0, playDuration - actualOffset);
+
         const targetVolume = pad.settings.volume;
         
-        if (startMode === 'FADE') {
+        if (actualOffset === 0 && startMode === 'FADE') {
            gainNode.gain.setValueAtTime(0, now);
-           gainNode.gain.linearRampToValueAtTime(targetVolume, now + Math.min(globalFadeDuration, playDuration));
+           gainNode.gain.linearRampToValueAtTime(targetVolume, now + Math.min(globalFadeDuration, remainingDuration));
         } else {
            gainNode.gain.setValueAtTime(0, now);
            gainNode.gain.linearRampToValueAtTime(targetVolume, now + 0.02);
         }
         
-        if (!pad.settings.loop && pad.settings.fadeOut > 0) {
-          const fadeOutStart = now + playDuration - pad.settings.fadeOut;
+        if (!shouldLoop && pad.settings.fadeOut > 0) {
+          const fadeOutStart = now + remainingDuration - pad.settings.fadeOut;
           if (fadeOutStart > now) {
              gainNode.gain.setValueAtTime(targetVolume, fadeOutStart);
-             gainNode.gain.linearRampToValueAtTime(0, now + playDuration);
+             gainNode.gain.linearRampToValueAtTime(0, now + remainingDuration);
           }
         }
 
-        if (pad.settings.loop) {
-          source.loopStart = startTime;
+        if (shouldLoop) {
+          source.loopStart = baseStartTime;
           source.loopEnd = endTime;
-          source.start(now, startTime); 
+          source.start(now, actualStartTime); 
         } else {
-          source.start(now, startTime, playDuration);
+          source.start(now, actualStartTime, remainingDuration);
         }
         
-        activeAudioNodes.current[padId] = { source, gain: gainNode, isStopping: false };
-        setPlayingPads(prev => ({ ...prev, [padId]: { startTime: now, duration: playDuration, loop: pad.settings.loop } }));
+        activeAudioNodes.current[padId] = { source, gain: gainNode, isStopping: false, isPausing: false, fromPlaylist };
+        setPlayingPads(prev => ({ ...prev, [padId]: { startTime: now, duration: playDuration, loop: shouldLoop, offset: actualOffset } }));
         
         source.onended = () => {
+          const nodeInfo = activeAudioNodes.current[padId];
+          const wasStoppedManually = nodeInfo ? nodeInfo.isStopping : true;
+          const wasPausing = nodeInfo ? nodeInfo.isPausing : false;
+          const wasFromPlaylist = nodeInfo ? nodeInfo.fromPlaylist : false;
+
           if (activeAudioNodes.current[padId]?.source === source) {
             delete activeAudioNodes.current[padId];
             setPlayingPads(prev => { const n = { ...prev }; delete n[padId]; return n; });
           }
+
+          if (wasFromPlaylist && !wasStoppedManually && !wasPausing && isPlaylistPlayingRef.current && !isPlaylistPausedRef.current) {
+            const list = playlistRef.current;
+            const nextIdx = playlistIndexRef.current + 1;
+            if (nextIdx < list.length) {
+              playPlaylistAtRef.current(nextIdx);
+            } else if (playlistLoopRef.current && list.length > 0) {
+              playPlaylistAtRef.current(0);
+            } else {
+              setIsPlaylistPlaying(false);
+              setIsPlaylistPaused(false);
+            }
+          }
         };
-      }, [audioCtx, startMode, playbackMode, globalFadeDuration, stopPad]); 
+      }, [audioCtx, startMode, playbackMode, globalFadeDuration, stopPad, isEditMode]); 
+
+      const resumePad = useCallback((padId) => {
+        const pausedInfo = pausedPadsRef.current[padId];
+        if (!pausedInfo) return;
+        const usePlaylist = pausedInfo.fromPlaylist && isPlaylistPlayingRef.current;
+        if (usePlaylist) {
+          setIsPlaylistPaused(false);
+          isPlaylistPausedRef.current = false;
+        }
+        triggerPad(padId, usePlaylist, pausedInfo.elapsed);
+      }, [triggerPad]);
+
+      // --- Playlist Playback Controls ---
+      const playPlaylistAt = useCallback((startIndex) => {
+        const list = playlistRef.current;
+        if (!list || list.length === 0) {
+          setIsPlaylistPlaying(false);
+          setIsPlaylistPaused(false);
+          return;
+        }
+        let targetIdx = startIndex;
+        let attempts = 0;
+        while (attempts < list.length) {
+          const padId = list[targetIdx];
+          const pad = padsRef.current[padId];
+          if (pad && pad.buffer) {
+            setPlaylistIndex(targetIdx);
+            playlistIndexRef.current = targetIdx;
+            setIsPlaylistPlaying(true);
+            isPlaylistPlayingRef.current = true;
+            setIsPlaylistPaused(false);
+            isPlaylistPausedRef.current = false;
+            triggerPad(padId, true, 0);
+            return;
+          }
+          targetIdx = (targetIdx + 1) % list.length;
+          attempts++;
+          if (targetIdx === 0 && !playlistLoopRef.current) break;
+        }
+        setIsPlaylistPlaying(false);
+        setIsPlaylistPaused(false);
+      }, [triggerPad]);
+
+      const playPlaylistAtRef = useRef(playPlaylistAt);
+      useEffect(() => { playPlaylistAtRef.current = playPlaylistAt; }, [playPlaylistAt]);
+
+      const pausePlaylist = useCallback(() => {
+        if (!isPlaylistPlayingRef.current || isPlaylistPausedRef.current) return;
+        const currentPadId = playlistRef.current[playlistIndexRef.current];
+        if (currentPadId !== undefined && activeAudioNodes.current[currentPadId]) {
+          pausePad(currentPadId);
+        } else {
+          setIsPlaylistPaused(true);
+          isPlaylistPausedRef.current = true;
+        }
+      }, [pausePad]);
+
+      const resumePlaylist = useCallback(() => {
+        if (!isPlaylistPlayingRef.current || !isPlaylistPausedRef.current) return;
+        const currentPadId = playlistRef.current[playlistIndexRef.current];
+        if (currentPadId !== undefined && pausedPadsRef.current[currentPadId]) {
+          resumePad(currentPadId);
+        } else {
+          playPlaylistAt(playlistIndexRef.current);
+        }
+      }, [resumePad, playPlaylistAt]);
+
+      const stopPlaylist = useCallback(() => {
+        setIsPlaylistPlaying(false);
+        isPlaylistPlayingRef.current = false;
+        setIsPlaylistPaused(false);
+        isPlaylistPausedRef.current = false;
+        Object.keys(activeAudioNodes.current).forEach((activeId) => {
+          stopPad(parseInt(activeId));
+        });
+        setPausedPads({});
+      }, [stopPad]);
+
+      const nextPlaylistTrack = useCallback(() => {
+        const list = playlistRef.current;
+        if (list.length === 0) return;
+        const nextIdx = (playlistIndexRef.current + 1) % list.length;
+        playPlaylistAt(nextIdx);
+      }, [playPlaylistAt]);
+
+      const addAllLoadedToPlaylist = () => {
+        const loadedIds = pads.filter(p => p.buffer || p.blob).map(p => p.id);
+        if (loadedIds.length > 0) {
+          setPlaylist(prev => [...prev, ...loadedIds]);
+        }
+      };
+
+      const movePlaylistItem = (index, direction) => {
+        const target = index + direction;
+        if (target < 0 || target >= playlist.length) return;
+        setPlaylist(prev => {
+          const next = [...prev];
+          const temp = next[index];
+          next[index] = next[target];
+          next[target] = temp;
+          return next;
+        });
+        if (isPlaylistPlaying) {
+          if (playlistIndex === index) setPlaylistIndex(target);
+          else if (playlistIndex === target) setPlaylistIndex(index);
+        }
+      };
+
+      const removePlaylistItem = (index) => {
+        setPlaylist(prev => prev.filter((_, i) => i !== index));
+        if (isPlaylistPlaying) {
+          if (index < playlistIndex) setPlaylistIndex(prev => prev - 1);
+          else if (index === playlistIndex) stopPlaylist();
+        }
+      };
 
       const triggerPadFromTimer = (padId) => {
          if (activeAudioNodes.current[padId]) {
@@ -699,16 +959,15 @@
 
       useEffect(() => {
         const handleKeyDown = (e) => {
-          if (!isReady || isEditMode || e.target.tagName === 'INPUT') return;
+          if (!isReady || isEditMode || e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
           const key = e.key.toLowerCase();
           const idx = KEY_MAP.indexOf(key);
-          if (idx !== -1 && idx < padCount) triggerPad(idx);
+          if (idx !== -1 && idx < padCount) triggerPad(currentPage * PADS_PER_PAGE_MAX + idx);
         };
         window.addEventListener('keydown', handleKeyDown);
         return () => window.removeEventListener('keydown', handleKeyDown);
-      }, [isReady, triggerPad, isEditMode, padCount]);
+      }, [isReady, triggerPad, isEditMode, padCount, currentPage]);
 
-      // --- Generic Update Pad Function ---
       const updatePad = (id, updates) => {
         setPads(prev => {
           const newPads = prev.map(p => p.id === id ? { ...p, ...updates } : p);
@@ -744,6 +1003,11 @@
         ? "grid grid-cols-2 sm:grid-cols-5 gap-2 sm:gap-4" 
         : "grid grid-cols-3 sm:grid-cols-5 gap-2 sm:gap-4";
 
+      const visiblePads = pads.slice(
+        currentPage * PADS_PER_PAGE_MAX,
+        currentPage * PADS_PER_PAGE_MAX + padCount
+      );
+
       return (
         <div className="flex flex-col h-screen bg-slate-900 text-slate-100 overflow-hidden select-none">
           <header className="flex flex-col gap-2 px-4 py-3 bg-slate-800 border-b border-slate-700 shadow-md z-10">
@@ -778,8 +1042,9 @@
 
               {/* 各種ボタン類 */}
               <div className="flex items-center gap-2 shrink-0 ml-4">
-                 <button onClick={togglePadCount} disabled={isProcessing} className="flex items-center gap-1 px-2 py-1.5 bg-slate-700 hover:bg-slate-600 rounded text-xs font-bold text-slate-300 disabled:opacity-30 mr-2" title="パッド数を切替"><Grid size={14} /> {padCount}</button>
-                 <button onClick={() => setShowPadFaders(!showPadFaders)} className={`flex items-center gap-1 px-3 py-1.5 rounded text-xs font-bold transition-colors mr-1 ${showPadFaders ? 'bg-blue-600 text-white' : 'bg-slate-700 hover:bg-slate-600 text-slate-300'}`} title="各パッドの音量フェーダーを表示"><Sliders size={14} /> Faders</button>
+                 <button onClick={togglePadCount} disabled={isProcessing} className="flex items-center gap-1 px-2 py-1.5 bg-slate-700 hover:bg-slate-600 rounded text-xs font-bold text-slate-300 disabled:opacity-30 mr-1" title="パッド数を切替"><Grid size={14} /> {padCount}</button>
+                 <button onClick={() => setShowPlaylist(!showPlaylist)} className={`flex items-center gap-1 px-3 py-1.5 rounded text-xs font-bold transition-colors ${isPlaylistPlaying && !isPlaylistPaused ? 'bg-emerald-600 text-white animate-pulse' : isPlaylistPaused ? 'bg-amber-600 text-white' : showPlaylist ? 'bg-indigo-600 text-white' : 'bg-slate-700 hover:bg-slate-600 text-slate-300'}`} title="プレイリスト再生パネル"><ListMusic size={14} /> <span className="hidden md:inline">Playlist</span></button>
+                 <button onClick={() => setShowPadFaders(!showPadFaders)} className={`flex items-center gap-1 px-3 py-1.5 rounded text-xs font-bold transition-colors ${showPadFaders ? 'bg-blue-600 text-white' : 'bg-slate-700 hover:bg-slate-600 text-slate-300'}`} title="各パッドの音量フェーダーを表示"><Sliders size={14} /> <span className="hidden md:inline">Faders</span></button>
                  <button onClick={() => { setIsEditMode(!isEditMode); setSwapSourceId(null); }} className={`flex items-center gap-1 px-3 py-1.5 rounded text-xs font-bold transition-colors ${isEditMode ? 'bg-amber-600 text-white animate-pulse' : 'bg-slate-700 hover:bg-slate-600 text-slate-300'}`}><Edit3 size={14} /> {isEditMode ? 'EDIT中' : 'EDIT'}</button>
                  <button onClick={() => setShowManual(true)} className="flex items-center gap-1 px-3 py-1.5 rounded text-xs font-bold bg-slate-700 hover:bg-slate-600 text-slate-300" title="マニュアル"><BookOpen size={16} /></button>
                  <div className="flex items-center gap-1 bg-slate-700/50 rounded p-0.5">
@@ -840,56 +1105,334 @@
               </div>
             )}
             {isEditMode && (
-              <div className="bg-amber-900/30 text-amber-200 text-xs text-center py-1 px-2 rounded border border-amber-800/50 flex items-center justify-center gap-2"><span>パッドをタップして移動(入替)</span><span className="w-px h-3 bg-amber-700"></span><span>右上の<Trash2 size={10} className="inline"/>で削除</span></div>
+              <div className="bg-amber-900/30 text-amber-200 text-xs text-center py-1 px-2 rounded border border-amber-800/50 flex items-center justify-center gap-2"><span>パッドをタップして移動(入替) ※別ページへの移動も可</span><span className="w-px h-3 bg-amber-700"></span><span>右上の<Trash2 size={10} className="inline"/>で削除</span></div>
             )}
-          </header>
 
-          <main className="flex-1 p-2 sm:p-4 overflow-y-auto">
-            {isProcessing && <div className="absolute inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm"><div className="text-xl font-bold animate-pulse">処理中...</div></div>}
-            <div className={`${gridClass} h-full max-h-[800px] mx-auto max-w-6xl`}>
-              {pads.map((pad, idx) => (
-                <div key={pad.id} className="relative w-full h-full">
-                  <PadBase 
-                    pad={pad} 
-                    playingInfo={playingPads[pad.id]} 
-                    audioCtx={audioCtx}
-                    isEditMode={isEditMode} 
-                    isSwapSelected={swapSourceId === pad.id}
-                    showFader={showPadFaders}
-                    onVolumeChange={(vol) => handlePadVolumeChange(pad.id, vol)}
-                    onInteraction={() => {
-                      if (isEditMode) { handlePadSwap(pad.id); }
-                      else if (!pad.buffer && !pad.blob) { fileInputRefs.current[idx].click(); }
-                      else { triggerPad(pad.id); }
-                    }}
-                  />
-                  <div className="absolute top-0 right-0 z-50 p-2 flex gap-2 pointer-events-auto">
-                    {isEditMode && (pad.buffer || pad.blob) && (
-                      <button 
-                        onPointerDown={(e) => e.stopPropagation()}
-                        onMouseDown={(e) => e.stopPropagation()}
-                        onClick={(e) => { e.stopPropagation(); requestDelete(pad.id); }}
-                        className="p-3 bg-red-600 hover:bg-red-500 text-white rounded-full shadow-lg touch-manipulation cursor-pointer"
-                      >
-                        <Trash2 size={20} />
-                      </button>
+            {/* Page Switcher Bar with Inline Rename */}
+            <div className="flex items-center justify-center gap-1.5 pt-1 flex-wrap">
+              {Array.from({ length: TOTAL_PAGES }, (_, pageIdx) => {
+                const startId = pageIdx * PADS_PER_PAGE_MAX;
+                const endId = startId + PADS_PER_PAGE_MAX;
+                const pageHasPlaying = Object.keys(playingPads).some(id => {
+                  const num = parseInt(id);
+                  return num >= startId && num < endId;
+                });
+                const pageHasPaused = Object.keys(pausedPads).some(id => {
+                  const num = parseInt(id);
+                  return num >= startId && num < endId;
+                });
+                const loadedCount = pads.slice(startId, startId + padCount).filter(p => p.buffer || p.blob).length;
+                const isActive = currentPage === pageIdx;
+                const isRenaming = editingPageIdx === pageIdx;
+
+                return (
+                  <div
+                    key={pageIdx}
+                    onClick={() => { if (!isRenaming) setCurrentPage(pageIdx); }}
+                    onDoubleClick={() => { setCurrentPage(pageIdx); setEditingPageIdx(pageIdx); }}
+                    className={`relative flex items-center gap-1.5 px-3 sm:px-4 py-1.5 rounded-lg text-xs font-bold transition-all border cursor-pointer ${
+                      isActive
+                        ? 'bg-blue-600 text-white border-blue-400 shadow-md'
+                        : 'bg-slate-900/60 text-slate-400 border-slate-700 hover:bg-slate-700 hover:text-white'
+                    }`}
+                    title="ダブルクリックまたは鉛筆アイコンでページ名を変更"
+                  >
+                    {isRenaming ? (
+                      <input
+                        type="text"
+                        autoFocus
+                        value={pageNames[pageIdx]}
+                        maxLength={16}
+                        onChange={(e) => handlePageNameChange(pageIdx, e.target.value)}
+                        onBlur={() => finishPageNameEdit(pageIdx)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === 'Escape') {
+                            e.preventDefault();
+                            finishPageNameEdit(pageIdx);
+                          }
+                        }}
+                        onClick={(e) => e.stopPropagation()}
+                        className="w-24 bg-slate-950 text-white text-xs font-bold px-1.5 py-0.5 rounded border border-blue-300 focus:outline-none"
+                        placeholder={DEFAULT_PAGE_NAMES[pageIdx]}
+                      />
+                    ) : (
+                      <span className="max-w-[110px] truncate">{pageNames[pageIdx]}</span>
                     )}
-                    {!isEditMode && (pad.buffer || pad.blob) && (
-                      <button 
-                        onPointerDown={(e) => e.stopPropagation()}
-                        onMouseDown={(e) => e.stopPropagation()}
-                        onClick={(e) => { e.stopPropagation(); setEditingPadId(pad.id); }}
-                        className="p-2 bg-black/40 hover:bg-black/60 text-white rounded-full shadow-sm touch-manipulation cursor-pointer"
+
+                    {!isRenaming && loadedCount > 0 && (
+                      <span className={`text-[10px] px-1.5 py-0.2 rounded-full ${isActive ? 'bg-blue-800/80 text-blue-100' : 'bg-slate-800 text-slate-400'}`}>
+                        {loadedCount}
+                      </span>
+                    )}
+                    {!isRenaming && pageHasPlaying && (
+                      <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shadow-[0_0_6px_#34d399]" title="再生中のパッドあり"></span>
+                    )}
+                    {!isRenaming && !pageHasPlaying && pageHasPaused && (
+                      <span className="w-2 h-2 rounded-full bg-amber-400" title="一時停止中のパッドあり"></span>
+                    )}
+                    {!isRenaming && (isActive || isEditMode) && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setCurrentPage(pageIdx);
+                          setEditingPageIdx(pageIdx);
+                        }}
+                        className={`p-0.5 rounded transition-colors ${isActive ? 'hover:bg-blue-500 text-blue-100' : 'hover:bg-slate-600 text-slate-400 hover:text-white'}`}
+                        title="ページ名を変更"
                       >
-                        <Settings size={16} />
+                        <Edit3 size={11} />
                       </button>
                     )}
                   </div>
-                  {isEditMode && <div className="absolute top-2 left-2 z-40 opacity-50 pointer-events-none text-white"><Move size={16} /></div>}
-                </div>
-              ))}
+                );
+              })}
             </div>
-          </main>
+          </header>
+
+          <div className="flex flex-1 overflow-hidden relative">
+            <main className="flex-1 p-2 sm:p-4 overflow-y-auto">
+              {isProcessing && <div className="absolute inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm"><div className="text-xl font-bold animate-pulse">処理中...</div></div>}
+              <div className={`${gridClass} h-full max-h-[800px] mx-auto max-w-6xl`}>
+                {visiblePads.map((pad) => (
+                  <div key={pad.id} className="relative w-full h-full">
+                    <PadBase 
+                      pad={pad} 
+                      playingInfo={playingPads[pad.id]} 
+                      pausedInfo={pausedPads[pad.id]}
+                      audioCtx={audioCtx}
+                      isEditMode={isEditMode} 
+                      isSwapSelected={swapSourceId === pad.id}
+                      showFader={showPadFaders}
+                      onVolumeChange={(vol) => handlePadVolumeChange(pad.id, vol)}
+                      onInteraction={() => {
+                        if (isEditMode) { handlePadSwap(pad.id); }
+                        else if (!pad.buffer && !pad.blob) { fileInputRefs.current[pad.id].click(); }
+                        else if (pausedPads[pad.id]) {
+                          resumePad(pad.id);
+                        }
+                        else { 
+                          if (isPlaylistPlaying) {
+                            setIsPlaylistPlaying(false);
+                            setIsPlaylistPaused(false);
+                          }
+                          triggerPad(pad.id); 
+                        }
+                      }}
+                    />
+                    <div className="absolute top-0 right-0 z-50 p-1.5 sm:p-2 flex gap-1 sm:gap-1.5 pointer-events-auto">
+                      {isEditMode && (pad.buffer || pad.blob) && (
+                        <button 
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onClick={(e) => { e.stopPropagation(); requestDelete(pad.id); }}
+                          className="p-3 bg-red-600 hover:bg-red-500 text-white rounded-full shadow-lg touch-manipulation cursor-pointer"
+                        >
+                          <Trash2 size={20} />
+                        </button>
+                      )}
+                      {!isEditMode && playingPads[pad.id] && (
+                        <button 
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onClick={(e) => { e.stopPropagation(); pausePad(pad.id); }}
+                          className="p-2 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-full shadow-md touch-manipulation cursor-pointer transition-colors"
+                          title="一時停止"
+                        >
+                          <Pause size={15} fill="currentColor" />
+                        </button>
+                      )}
+                      {!isEditMode && pausedPads[pad.id] && (
+                        <>
+                          <button 
+                            onPointerDown={(e) => e.stopPropagation()}
+                            onMouseDown={(e) => e.stopPropagation()}
+                            onClick={(e) => { e.stopPropagation(); resumePad(pad.id); }}
+                            className="p-2 bg-emerald-500 hover:bg-emerald-400 text-white rounded-full shadow-md touch-manipulation cursor-pointer transition-colors"
+                            title="再開"
+                          >
+                            <Play size={15} fill="currentColor" />
+                          </button>
+                          <button 
+                            onPointerDown={(e) => e.stopPropagation()}
+                            onMouseDown={(e) => e.stopPropagation()}
+                            onClick={(e) => { e.stopPropagation(); stopPad(pad.id); if (isPlaylistPlaying && playlist[playlistIndex] === pad.id) { setIsPlaylistPlaying(false); setIsPlaylistPaused(false); } }}
+                            className="p-2 bg-red-600 hover:bg-red-500 text-white rounded-full shadow-md touch-manipulation cursor-pointer transition-colors"
+                            title="停止（頭出し）"
+                          >
+                            <Square size={14} fill="currentColor" />
+                          </button>
+                        </>
+                      )}
+                      {!isEditMode && (pad.buffer || pad.blob) && (
+                        <button 
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onClick={(e) => { e.stopPropagation(); setEditingPadId(pad.id); }}
+                          className="p-2 bg-black/40 hover:bg-black/60 text-white rounded-full shadow-sm touch-manipulation cursor-pointer"
+                        >
+                          <Settings size={16} />
+                        </button>
+                      )}
+                    </div>
+                    {isEditMode && <div className="absolute top-2 left-2 z-40 opacity-50 pointer-events-none text-white"><Move size={16} /></div>}
+                  </div>
+                ))}
+              </div>
+            </main>
+
+            {/* Playlist Sidebar Panel */}
+            {showPlaylist && (
+              <aside className="w-72 sm:w-80 bg-slate-800 border-l border-slate-700 flex flex-col shadow-2xl z-30 absolute sm:relative right-0 top-0 bottom-0">
+                <div className="p-3 bg-slate-900/70 border-b border-slate-700 flex items-center justify-between">
+                  <div className="flex items-center gap-2 font-bold text-sm">
+                    <ListMusic size={16} className="text-indigo-400" />
+                    <span>Playlist</span>
+                    <span className="text-xs text-slate-400 font-normal">({playlist.length}曲)</span>
+                  </div>
+                  <button onClick={() => setShowPlaylist(false)} className="p-1 hover:bg-slate-700 rounded text-slate-400 hover:text-white"><X size={16} /></button>
+                </div>
+
+                {/* Transport Controls */}
+                <div className="p-3 bg-slate-900/40 border-b border-slate-700 flex items-center justify-center gap-2">
+                  {!isPlaylistPlaying ? (
+                    <button 
+                      onClick={() => playPlaylistAt(playlistIndex < playlist.length ? playlistIndex : 0)}
+                      disabled={playlist.length === 0}
+                      className="flex-1 flex items-center justify-center gap-1.5 py-2 px-3 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white rounded-lg font-bold text-xs shadow transition-colors"
+                    >
+                      <Play size={14} fill="currentColor" /> 連続再生
+                    </button>
+                  ) : (
+                    <>
+                      {!isPlaylistPaused ? (
+                        <button 
+                          onClick={pausePlaylist}
+                          className="flex-1 flex items-center justify-center gap-1.5 py-2 px-3 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-lg font-bold text-xs shadow transition-colors"
+                        >
+                          <Pause size={14} fill="currentColor" /> 一時停止
+                        </button>
+                      ) : (
+                        <button 
+                          onClick={resumePlaylist}
+                          className="flex-1 flex items-center justify-center gap-1.5 py-2 px-3 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg font-bold text-xs shadow transition-colors"
+                        >
+                          <Play size={14} fill="currentColor" /> 再開
+                        </button>
+                      )}
+                      <button 
+                        onClick={stopPlaylist}
+                        className="p-2 bg-red-600 hover:bg-red-500 text-white rounded-lg shadow transition-colors"
+                        title="停止"
+                      >
+                        <Square size={16} fill="currentColor" />
+                      </button>
+                    </>
+                  )}
+                  <button 
+                    onClick={nextPlaylistTrack}
+                    disabled={playlist.length === 0}
+                    className="p-2 bg-slate-700 hover:bg-slate-600 disabled:opacity-40 text-white rounded-lg transition-colors"
+                    title="次の曲へ"
+                  >
+                    <SkipForward size={16} />
+                  </button>
+                  <button 
+                    onClick={() => setPlaylistLoop(!playlistLoop)}
+                    className={`p-2 rounded-lg transition-colors ${playlistLoop ? 'bg-blue-600 text-white' : 'bg-slate-700 hover:bg-slate-600 text-slate-400'}`}
+                    title="リスト全体をループ"
+                  >
+                    <Repeat size={16} />
+                  </button>
+                </div>
+
+                {/* Add Pad Controls */}
+                <div className="p-2.5 border-b border-slate-700 space-y-2 bg-slate-800/80">
+                  <div className="flex gap-1.5">
+                    <select 
+                      className="flex-1 bg-slate-900 border border-slate-600 rounded px-2 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-blue-500"
+                      defaultValue=""
+                      onChange={(e) => {
+                        const val = parseInt(e.target.value);
+                        if (!isNaN(val)) {
+                          setPlaylist(prev => [...prev, val]);
+                          e.target.value = "";
+                        }
+                      }}
+                    >
+                      <option value="" disabled>+ パッドを追加...</option>
+                      {pads.filter(p => p.buffer || p.blob).map(p => {
+                        const pIdx = Math.floor(p.id / PADS_PER_PAGE_MAX);
+                        return (
+                          <option key={p.id} value={p.id}>[{pageNames[pIdx]} / {p.keyTrigger.toUpperCase()}] {p.name}</option>
+                        );
+                      })}
+                    </select>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <button 
+                      onClick={addAllLoadedToPlaylist}
+                      className="flex-1 text-[11px] bg-slate-700 hover:bg-slate-600 text-slate-200 py-1 px-2 rounded flex items-center justify-center gap-1 transition-colors"
+                    >
+                      <Plus size={12} /> 読込済を全て追加
+                    </button>
+                    {playlist.length > 0 && (
+                      <button 
+                        onClick={() => { stopPlaylist(); setPlaylist([]); setPlaylistIndex(0); }}
+                        className="text-[11px] bg-slate-700 hover:bg-red-600/80 text-slate-300 hover:text-white py-1 px-2 rounded transition-colors"
+                      >
+                        クリア
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Playlist Items */}
+                <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
+                  {playlist.length === 0 ? (
+                    <div className="text-center text-slate-500 text-xs py-10 px-4 leading-relaxed">
+                      リストが空です。<br/>上のメニューから音声入りのパッドを追加してください。
+                    </div>
+                  ) : (
+                    playlist.map((padId, idx) => {
+                      const pad = pads.find(p => p.id === padId);
+                      if (!pad) return null;
+                      const pIdx = Math.floor(pad.id / PADS_PER_PAGE_MAX);
+                      const isCurrent = isPlaylistPlaying && playlistIndex === idx;
+                      const isCurrentPaused = isCurrent && isPlaylistPaused;
+                      const dur = pad.buffer ? pad.buffer.duration * (pad.settings.end - pad.settings.start) : 0;
+                      return (
+                        <div 
+                          key={`${padId}-${idx}`}
+                          onClick={() => playPlaylistAt(idx)}
+                          className={`flex items-center gap-2 p-2 rounded-lg cursor-pointer border transition-all ${isCurrentPaused ? 'bg-amber-600/30 border-amber-400 ring-1 ring-amber-400' : isCurrent ? 'bg-indigo-600/40 border-indigo-400 ring-1 ring-indigo-400' : 'bg-slate-900/60 border-slate-700/60 hover:bg-slate-700/60'}`}
+                        >
+                          <div className={`w-5 h-5 rounded-full flex items-center justify-center text-[10px] font-bold shrink-0 ${isCurrentPaused ? 'bg-amber-500 text-slate-950' : isCurrent ? 'bg-emerald-500 text-white animate-pulse' : 'bg-slate-700 text-slate-400'}`}>
+                            {isCurrentPaused ? '❚❚' : isCurrent ? '▶' : idx + 1}
+                          </div>
+                          <div className="flex-1 min-w-0">
+                            <div className="text-xs font-bold text-white truncate">{pad.name}</div>
+                            <div className="text-[10px] text-slate-400 font-mono flex items-center gap-1.5 truncate">
+                              <span className="truncate">{pageNames[pIdx]}</span>
+                              <span>•</span>
+                              <span>Pad {(pad.id % PADS_PER_PAGE_MAX) + 1}</span>
+                              <span>•</span>
+                              <span>{formatDuration(dur)}</span>
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-0.5 shrink-0" onClick={(e) => e.stopPropagation()}>
+                            <button onClick={() => movePlaylistItem(idx, -1)} disabled={idx === 0} className="p-1 hover:bg-slate-600 rounded text-slate-400 hover:text-white disabled:opacity-20"><ChevronUp size={14} /></button>
+                            <button onClick={() => movePlaylistItem(idx, 1)} disabled={idx === playlist.length - 1} className="p-1 hover:bg-slate-600 rounded text-slate-400 hover:text-white disabled:opacity-20"><ChevronDown size={14} /></button>
+                            <button onClick={() => removePlaylistItem(idx)} className="p-1 hover:bg-red-600/80 rounded text-slate-400 hover:text-white"><X size={14} /></button>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </aside>
+            )}
+          </div>
           {pads.map((pad, idx) => (
             <input key={pad.id} type="file" accept="audio/*,.wav,.mp3,.m4a,.aif,.aiff,.aac,.flac,.ogg" className="hidden" ref={el => fileInputRefs.current[idx] = el} onChange={(e) => handleFileUpload(e, idx)} />
           ))}
@@ -925,7 +1468,7 @@
       );
     }
 
-    const PadBase = ({ pad, playingInfo, audioCtx, isEditMode, isSwapSelected, onInteraction, showFader, onVolumeChange }) => {
+    const PadBase = ({ pad, playingInfo, pausedInfo, audioCtx, isEditMode, isSwapSelected, onInteraction, showFader, onVolumeChange }) => {
       const hasAudio = !!pad.buffer || !!pad.blob;
       const progressRef = useRef(null);
       const padRef = useRef(null);
@@ -944,16 +1487,23 @@
 
       useEffect(() => {
         if (!playingInfo || !audioCtx) {
-          if (progressRef.current) progressRef.current.style.width = '0%';
-          if (padRef.current) padRef.current.classList.remove('animate-flash');
-          if (timeDisplayRef.current && totalDuration > 0) { timeDisplayRef.current.innerText = formatDuration(totalDuration); }
           if (animationRef.current) cancelAnimationFrame(animationRef.current);
+          if (padRef.current) padRef.current.classList.remove('animate-flash');
+          if (pausedInfo) {
+            const pct = pausedInfo.duration > 0 ? Math.min(100, Math.max(0, (pausedInfo.elapsed / pausedInfo.duration) * 100)) : 0;
+            const remaining = Math.max(0, pausedInfo.duration - pausedInfo.elapsed);
+            if (progressRef.current) progressRef.current.style.width = `${pct}%`;
+            if (timeDisplayRef.current) timeDisplayRef.current.innerText = formatDuration(remaining);
+          } else {
+            if (progressRef.current) progressRef.current.style.width = '0%';
+            if (timeDisplayRef.current && totalDuration > 0) { timeDisplayRef.current.innerText = formatDuration(totalDuration); }
+          }
           return;
         }
 
         const update = () => {
           const now = audioCtx.currentTime;
-          const elapsed = now - playingInfo.startTime;
+          const elapsed = (playingInfo.offset || 0) + (now - playingInfo.startTime);
           const duration = playingInfo.duration;
           let displayTime = 0;
           let percent = 0;
@@ -981,15 +1531,19 @@
         };
         animationRef.current = requestAnimationFrame(update);
         return () => cancelAnimationFrame(animationRef.current);
-      }, [playingInfo, audioCtx, totalDuration]);
+      }, [playingInfo, pausedInfo, audioCtx, totalDuration]);
+
+      const pausedPercent = pausedInfo && pausedInfo.duration > 0
+        ? Math.min(100, Math.max(0, (pausedInfo.elapsed / pausedInfo.duration) * 100))
+        : 0;
 
       return (
         <div 
           ref={padRef}
-          className={`w-full h-full rounded-xl border-b-4 transition-all active:border-b-0 active:translate-y-1 cursor-pointer relative overflow-hidden ${hasAudio ? pad.color : 'bg-slate-700 border-slate-600'} ${hasAudio ? 'border-black/20' : ''} ${playingInfo ? 'brightness-125 scale-[0.98] border-b-0 translate-y-1 ring-4 ring-white/50' : ''} ${isEditMode ? 'ring-2 ring-amber-500/50 border-amber-600 border-dashed' : ''} ${isSwapSelected ? 'ring-4 ring-amber-400 animate-pulse scale-95 opacity-80' : ''}`} 
+          className={`w-full h-full rounded-xl border-b-4 transition-all active:border-b-0 active:translate-y-1 cursor-pointer relative overflow-hidden ${hasAudio ? pad.color : 'bg-slate-700 border-slate-600'} ${hasAudio ? 'border-black/20' : ''} ${playingInfo ? 'brightness-125 scale-[0.98] border-b-0 translate-y-1 ring-4 ring-white/50' : ''} ${pausedInfo && !playingInfo ? 'ring-4 ring-amber-400/80 brightness-90' : ''} ${isEditMode ? 'ring-2 ring-amber-500/50 border-amber-600 border-dashed' : ''} ${isSwapSelected ? 'ring-4 ring-amber-400 animate-pulse scale-95 opacity-80' : ''}`} 
           onPointerDown={handlePointer} onClick={handlePointer}
         >
-          {playingInfo && <div className="absolute bottom-0 left-0 h-full bg-white/20 pointer-events-none transition-all duration-75 ease-linear" ref={progressRef} style={{width: '0%'}}></div>}
+          {(playingInfo || pausedInfo) && <div className={`absolute bottom-0 left-0 h-full pointer-events-none transition-all duration-75 ease-linear ${pausedInfo && !playingInfo ? 'bg-amber-400/25' : 'bg-white/20'}`} ref={progressRef} style={{width: playingInfo ? '0%' : `${pausedPercent}%`}}></div>}
           <div className="absolute top-2 left-2 flex gap-1 pointer-events-none text-white/50">
              {pad.settings.loop && hasAudio && !isEditMode && <Repeat size={14} />}
              {pad.settings.enableTrigger && hasAudio && !isEditMode && <Timer size={14} className="text-yellow-400" />}
@@ -1004,7 +1558,8 @@
                  <div className="font-bold text-sm sm:text-lg text-white drop-shadow-md break-all line-clamp-2 leading-tight px-1 mb-1">{pad.name}</div>
                  {!isEditMode && (<div className="flex items-center justify-center gap-1 text-[10px] sm:text-[12px] font-mono font-bold bg-black/30 rounded-full px-3 py-1 mx-auto w-fit text-white border border-white/20 shadow-sm"><Clock size={10} className="sm:w-3 sm:h-3" /> <span ref={timeDisplayRef}>{formatDuration(totalDuration)}</span></div>)}
                  {playingInfo && (<div className="absolute bottom-1 left-0 right-0 flex justify-center"><div className="animate-pulse text-[8px] sm:text-[10px] font-bold uppercase tracking-wider text-white/80">PLAYING</div></div>)}
-                 {!isEditMode && pad.settings.enableTrigger && !playingInfo && (
+                 {pausedInfo && !playingInfo && (<div className="absolute bottom-1 left-0 right-0 flex justify-center"><div className="text-[8px] sm:text-[10px] font-bold uppercase tracking-wider text-amber-300 bg-black/40 px-1.5 rounded">PAUSED</div></div>)}
+                 {!isEditMode && pad.settings.enableTrigger && !playingInfo && !pausedInfo && (
                     <div className="absolute bottom-1 left-0 right-0 flex justify-center text-[9px] text-yellow-300 font-mono bg-black/40 w-fit mx-auto px-1 rounded">
                        @{pad.settings.triggerTime}
                     </div>
@@ -1483,7 +2038,7 @@
                     <input type="range" min="0" max="4.0" step="0.1" value={pad.settings.volume} onChange={(e) => onUpdateSettings({ volume: parseFloat(e.target.value) })} className="w-full accent-yellow-400 h-2 bg-slate-700 rounded-lg appearance-none cursor-pointer touch-none p-2" />
                   </div>
                   <div className="pt-4 border-t border-slate-600/50 text-right">
-                    <button onClick={() => { if(confirm("設定を初期状態に戻しますか？")) { onUpdateSettings({ start: 0, end: 1, fadeIn: 0, fadeOut: 0, volume: 1, loop: false }); } }} className="text-xs text-slate-400 hover:text-white underline">設定を初期化</button>
+                    <button onClick={() => setShowResetConfirm(true)} className="text-xs text-slate-400 hover:text-white underline">設定を初期化</button>
                   </div>
                 </div>
               </div>
@@ -1505,6 +2060,43 @@
                 </div>
               </div>
             )}
+          </div>
+        </div>
+      );
+    };
+
+    const ManualModal = ({ onClose }) => {
+      return (
+        <div className="fixed inset-0 z-[200] flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm">
+          <div className="bg-white text-slate-800 rounded-xl w-full max-w-3xl h-[85vh] flex flex-col shadow-2xl overflow-hidden">
+            <div className="bg-slate-900 text-white p-4 flex justify-between items-center flex-shrink-0">
+              <div className="flex items-center gap-2">
+                <BookOpen className="text-blue-400" />
+                <h2 className="text-lg font-bold">操作マニュアル</h2>
+              </div>
+              <button onClick={onClose} className="p-2 hover:bg-slate-700 rounded-full"><X size={20} /></button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-6 space-y-8 text-sm leading-relaxed">
+              <section>
+                <h3 className="text-base font-bold border-b-2 border-blue-500 pb-1 mb-3">1. 基本操作・ページ切替・一時停止・フェーダー</h3>
+                <p>空のパッドをタップして音声を読み込み、タップで再生・停止します。ヘッダーのページタブで最大4ページ（計80パッド）を切り替えでき、タブをダブルクリックまたは鉛筆アイコンからページ名も自由に変更できます（別ページで再生中の音も途切れません）。再生中にパッド右上の「❚❚」ボタンで一時停止でき、一時停止中は「▶」ボタン（またはパッド本体）で続きから再開、「■」ボタンで頭出し停止ができます。歯車アイコンから波形編集やリネーム、「Faders」ボタンで音量スライダー（80%位置が0dB）と0dBリセットボタンの表示が可能です。</p>
+              </section>
+              <section>
+                <h3 className="text-base font-bold border-b-2 border-indigo-500 pb-1 mb-3">2. プレイリスト再生 (Playlist)</h3>
+                <p>画面上部の「Playlist」ボタンからパネルを開き、音声入りのパッドを追加して順番に連続再生できます。再生中の「一時停止 / 再開」、リスト全体のループ再生、曲順の入れ替え（↑↓）、次の曲へのスキップにも対応しています。</p>
+              </section>
+              <section>
+                <h3 className="text-base font-bold border-b-2 border-green-500 pb-1 mb-3">3. 再生モード (Mode / Start / Stop)</h3>
+                <p>SWITCH（切替）/ MIX（重ね鳴らし）、開始・停止時のCUT / FADE、フェード時間を画面上部で設定できます。</p>
+              </section>
+              <section>
+                <h3 className="text-base font-bold border-b-2 border-purple-500 pb-1 mb-3">4. EDITモードとプロジェクト保存</h3>
+                <p>「EDIT」モードではパッドの入れ替え（別ページ間も可）・削除ができます。右上の保存・読込アイコンから、音声・設定・ページ名・プレイリストをまとめた `.tsp` ファイルの書き出しと復元ができます。</p>
+              </section>
+            </div>
+            <div className="p-4 bg-slate-100 text-center flex-shrink-0 border-t border-slate-200">
+              <button onClick={onClose} className="px-6 py-2 bg-slate-800 hover:bg-slate-700 text-white rounded-full font-bold text-sm transition-colors">閉じる</button>
+            </div>
           </div>
         </div>
       );
