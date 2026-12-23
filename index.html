@@ -1686,7 +1686,9 @@
                   <div className="grid grid-cols-2 gap-3">
                     <div className="space-y-1">
                       <div className="flex justify-between text-xs">
-                        <span className="text-slate-300">Fade In</span>
+                        <span className="text-slate-300" title="0秒より大きい場合はStartモードのFade In設定より優先されます">
+                          Fade In <span className="text-[9px] text-slate-500">(個別優先)</span>
+                        </span>
                         <span className="font-mono-num">{pad.settings.fadeIn.toFixed(1)}s</span>
                       </div>
                       <input
@@ -1852,7 +1854,7 @@
             <section className="p-4 rounded-xl bg-[#080c14] border border-white/[0.08] space-y-2">
               <h3 className="font-bold text-emerald-400 flex items-center gap-2">2. マスターメーター・再生モード・フェーダー</h3>
               <p className="text-slate-300">
-                ヘッダー左上の横長ステレオLEDメーターは全体出力をリアルタイム表示し、<b className="text-white">80%の位置が 0dB</b>（白線）の基準です。上部の <b className="text-white">SWITCH / MIX</b> で切替再生・重ね再生を選択し、<b className="text-white">Start / Stop</b> で再生開始・停止時の CUT / FADE を設定できます。「Faders」ボタンで各パッドの下に音量スライダー（80%＝0dBのLOGカーブ・0dBリセットボタン付き）を表示します。
+                ヘッダー左上の横長ステレオLEDメーターは全体出力をリアルタイム表示し、<b className="text-white">80%の位置が 0dB</b>（白線）の基準です。上部の <b className="text-white">SWITCH / MIX</b> で切替再生・重ね再生を選択し、<b className="text-white">Start / Stop</b> で再生開始・停止時の CUT / FADE と <b className="text-white">Fade In / Fade Out の時間</b>をそれぞれ個別に設定できます（波形編集で個別に Fade In を設定したパッドはその値が優先されます）。「Faders」ボタンで各パッドの下に音量スライダー（80%＝0dBのLOGカーブ・0dBリセットボタン付き）を表示します。
               </p>
             </section>
             <section className="p-4 rounded-xl bg-[#080c14] border border-white/[0.08] space-y-2">
@@ -1903,7 +1905,8 @@
       const [playbackMode, setPlaybackMode] = useState('SWITCH'); // 'SWITCH' | 'MIX'
       const [startMode, setStartMode] = useState('CUT');          // 'CUT' | 'FADE'
       const [stopMode, setStopMode] = useState('FADE');           // 'CUT' | 'FADE'
-      const [globalFadeDuration, setGlobalFadeDuration] = useState(1.0);
+      const [globalFadeInDuration, setGlobalFadeInDuration] = useState(1.0);
+      const [globalFadeOutDuration, setGlobalFadeOutDuration] = useState(1.0);
 
       // UI Flags
       const [showFaders, setShowFaders] = useState(false);
@@ -2023,7 +2026,7 @@
         try {
           const [
             savedPageNames, savedPageColors, savedPadCount, savedStartMode,
-            savedStopMode, savedFade, savedPlaybackMode, savedPlaylist,
+            savedStopMode, savedFade, savedFadeIn, savedFadeOut, savedPlaybackMode, savedPlaylist,
             savedPlaylistLoop, savedShowFaders, savedPadsMeta
           ] = await Promise.all([
             safeStorage.get('pageNames'),
@@ -2032,6 +2035,8 @@
             safeStorage.get('startMode'),
             safeStorage.get('stopMode'),
             safeStorage.get('globalFadeDuration'),
+            safeStorage.get('globalFadeInDuration'),
+            safeStorage.get('globalFadeOutDuration'),
             safeStorage.get('playbackMode'),
             safeStorage.get('playlist'),
             safeStorage.get('playlistLoop'),
@@ -2048,7 +2053,12 @@
           if (savedPadCount === 10 || savedPadCount === 20) setPadCount(savedPadCount);
           if (savedStartMode === 'CUT' || savedStartMode === 'FADE') setStartMode(savedStartMode);
           if (savedStopMode === 'CUT' || savedStopMode === 'FADE') setStopMode(savedStopMode);
-          if (typeof savedFade === 'number' && Number.isFinite(savedFade)) setGlobalFadeDuration(savedFade);
+          // 既存の globalFadeDuration 保存値がある場合は初期値として引き継ぐ
+          const fallbackFade = (typeof savedFade === 'number' && Number.isFinite(savedFade)) ? savedFade : 1.0;
+          if (typeof savedFadeIn === 'number' && Number.isFinite(savedFadeIn)) setGlobalFadeInDuration(savedFadeIn);
+          else setGlobalFadeInDuration(fallbackFade);
+          if (typeof savedFadeOut === 'number' && Number.isFinite(savedFadeOut)) setGlobalFadeOutDuration(savedFadeOut);
+          else setGlobalFadeOutDuration(fallbackFade);
           if (savedPlaybackMode === 'SWITCH' || savedPlaybackMode === 'MIX') setPlaybackMode(savedPlaybackMode);
           if (Array.isArray(savedPlaylist)) setPlaylist(savedPlaylist.filter((id) => typeof id === 'number' && id >= 0 && id < TOTAL_PADS));
           if (typeof savedPlaylistLoop === 'boolean') setPlaylistLoop(savedPlaylistLoop);
@@ -2157,10 +2167,12 @@
         if (!hasHydratedRef.current) return;
         safeStorage.set('startMode', startMode);
         safeStorage.set('stopMode', stopMode);
-        safeStorage.set('globalFadeDuration', globalFadeDuration);
+        safeStorage.set('globalFadeInDuration', globalFadeInDuration);
+        safeStorage.set('globalFadeOutDuration', globalFadeOutDuration);
+        safeStorage.set('globalFadeDuration', globalFadeOutDuration);
         safeStorage.set('playbackMode', playbackMode);
         safeStorage.set('showFaders', showFaders);
-      }, [startMode, stopMode, globalFadeDuration, playbackMode, showFaders]);
+      }, [startMode, stopMode, globalFadeInDuration, globalFadeOutDuration, playbackMode, showFaders]);
       useEffect(() => {
         if (!hasHydratedRef.current) return;
         safeStorage.set('playlist', playlist);
@@ -2185,7 +2197,7 @@
       // =======================================================================
       // Stop / Pause / Play / Resume Audio Engine
       // =======================================================================
-      const stopPad = useCallback((padId, mode = stopMode, fadeSec = globalFadeDuration) => {
+      const stopPad = useCallback((padId, mode = stopMode, fadeSec = globalFadeOutDuration) => {
         const node = activeAudioNodes.current[padId];
         if (!node || !audioCtx) return;
         if (node.isStopping) return;
@@ -2212,7 +2224,7 @@
             return next;
           });
         }
-      }, [audioCtx, stopMode, globalFadeDuration]);
+      }, [audioCtx, stopMode, globalFadeOutDuration]);
 
       const stopAllPads = useCallback((mode = 'CUT', fadeSec = 0) => {
         playlistSessionRef.current += 1;
@@ -2309,7 +2321,7 @@
           Object.keys(activeAudioNodes.current).forEach((idStr) => {
             const otherId = parseInt(idStr, 10);
             if (otherId !== padId) {
-              stopPad(otherId, stopMode, globalFadeDuration);
+              stopPad(otherId, stopMode, globalFadeOutDuration);
             }
           });
           setPausedPads((prev) => {
@@ -2359,34 +2371,45 @@
         envGain.connect(volGain);
         volGain.connect(masterNodes.gain || audioCtx.destination);
 
-        const now = audioCtx.currentTime;
+        // Determine loop behavior (disabled during playlist playback so tracks advance)
         const shouldLoop = !!pad.settings.loop && playlistSessionId === null;
         if (shouldLoop) {
           source.loop = true;
           source.loopStart = trimStartSec;
-          source.loopEnd = trimEndSec;
+          source.loopEnd = Math.max(trimStartSec + 0.01, trimEndSec);
         }
 
-        // Fade In envelope (global startMode or per-pad fadeIn)
+        const now = audioCtx.currentTime;
+
+        // Fade In envelope (個別の Fade In が 0 秒より大きい場合はそちらを優先、未設定時は Start モードの Fade In 時間を使用)
         const fadeInSec = isResume
           ? 0.012
-          : Math.max(
-              pad.settings.fadeIn || 0,
-              startMode === 'FADE' ? globalFadeDuration : 0
-            );
+          : (pad.settings.fadeIn > 0
+              ? pad.settings.fadeIn
+              : (startMode === 'FADE' ? globalFadeInDuration : 0));
 
-        if (fadeInSec > 0) {
-          const clampedFi = shouldLoop ? Math.min(fadeInSec, 5) : Math.min(fadeInSec, playDur * 0.9);
+        // Non-looping 時の Fade In / Fade Out の長さを計算し、合計が再生長を超える場合は比率で調整
+        let effFadeIn = shouldLoop ? fadeInSec : Math.min(fadeInSec, playDur * 0.9);
+        let effFadeOut = (!shouldLoop && pad.settings.fadeOut > 0)
+          ? Math.min(pad.settings.fadeOut, Math.max(0.02, playDur - 0.01))
+          : 0;
+
+        if (!shouldLoop && effFadeIn > 0 && effFadeOut > 0 && effFadeIn + effFadeOut > playDur) {
+          const scale = playDur / (effFadeIn + effFadeOut);
+          effFadeIn *= scale;
+          effFadeOut *= scale;
+        }
+
+        if (effFadeIn > 0) {
           envGain.gain.setValueAtTime(0.0001, now);
-          envGain.gain.linearRampToValueAtTime(1.0, now + clampedFi);
+          envGain.gain.linearRampToValueAtTime(1.0, now + Math.max(0.01, effFadeIn));
         } else {
           envGain.gain.setValueAtTime(1.0, now);
         }
 
         // Internal Fade Out envelope (when non-looping)
-        if (!shouldLoop && pad.settings.fadeOut > 0) {
-          const clampedFo = Math.min(pad.settings.fadeOut, Math.max(0.02, playDur - 0.01));
-          const foStart = now + playDur - clampedFo;
+        if (effFadeOut > 0) {
+          const foStart = now + playDur - effFadeOut;
           if (foStart > now + 0.01) {
             envGain.gain.setValueAtTime(1.0, foStart);
             envGain.gain.linearRampToValueAtTime(0.0001, now + playDur);
@@ -2459,7 +2482,7 @@
         };
 
         return true;
-      }, [audioCtx, masterNodes.gain, playbackMode, startMode, stopMode, globalFadeDuration, stopPad]);
+      }, [audioCtx, masterNodes.gain, playbackMode, startMode, stopMode, globalFadeInDuration, globalFadeOutDuration, stopPad]);
 
       const resumePad = useCallback((padId) => {
         const pInfo = pausedPadsRef.current[padId];
@@ -2493,7 +2516,7 @@
         if (activeAudioNodes.current[padId] && !opts.forcePlay) {
           const node = activeAudioNodes.current[padId];
           const wasPlaylist = node.playlistSessionId !== null && node.playlistSessionId === playlistSessionRef.current;
-          stopPad(padId, stopMode, globalFadeDuration);
+          stopPad(padId, stopMode, globalFadeOutDuration);
           if (wasPlaylist) {
             playlistSessionRef.current += 1;
             setIsPlaylistPlaying(false);
@@ -2510,7 +2533,7 @@
         }
 
         startPadPlayback(padId);
-      }, [stopPad, stopMode, globalFadeDuration, resumePad, startPadPlayback, showToast]);
+      }, [stopPad, stopMode, globalFadeOutDuration, resumePad, startPadPlayback, showToast]);
 
       const triggerPadRef = useRef(triggerPad);
       useEffect(() => { triggerPadRef.current = triggerPad; }, [triggerPad]);
@@ -2546,7 +2569,7 @@
         const sessionId = existingSessionId !== null ? existingSessionId : ++playlistSessionRef.current;
         // Stop any other active audio cleanly
         Object.keys(activeAudioNodes.current).forEach((k) => {
-          stopPad(parseInt(k, 10), stopMode, globalFadeDuration);
+          stopPad(parseInt(k, 10), stopMode, globalFadeOutDuration);
         });
 
         setIsPlaylistPlaying(true);
@@ -2557,7 +2580,7 @@
           playlistSessionId: sessionId,
           ignoreMode: true
         });
-      }, [startPadPlayback, stopPad, stopMode, globalFadeDuration, showToast]);
+      }, [startPadPlayback, stopPad, stopMode, globalFadeOutDuration, showToast]);
 
       useEffect(() => { playPlaylistAtRef.current = playPlaylistAt; }, [playPlaylistAt]);
 
@@ -2565,7 +2588,7 @@
         playlistSessionRef.current += 1;
         const curPadId = playlist[playlistIndex];
         if (curPadId !== undefined && activeAudioNodes.current[curPadId]) {
-          stopPad(curPadId, stopMode, globalFadeDuration);
+          stopPad(curPadId, stopMode, globalFadeOutDuration);
         }
         setPausedPads((prev) => {
           const next = { ...prev };
@@ -2719,7 +2742,10 @@
           const zip = new window.JSZip();
           const metadata = {
             version: 2,
-            startMode, stopMode, globalFadeDuration, playbackMode,
+            startMode, stopMode,
+            globalFadeInDuration, globalFadeOutDuration,
+            globalFadeDuration: globalFadeOutDuration,
+            playbackMode,
             playlist, playlistLoop, pageNames, pageColors,
             padCount, timestamp: new Date().toISOString(), pads: []
           };
@@ -2775,7 +2801,11 @@
 
           if (metadata.startMode === 'CUT' || metadata.startMode === 'FADE') setStartMode(metadata.startMode);
           if (metadata.stopMode === 'CUT' || metadata.stopMode === 'FADE') setStopMode(metadata.stopMode);
-          if (typeof metadata.globalFadeDuration === 'number') setGlobalFadeDuration(metadata.globalFadeDuration);
+          const fallbackFade = typeof metadata.globalFadeDuration === 'number' ? metadata.globalFadeDuration : 1.0;
+          if (typeof metadata.globalFadeInDuration === 'number') setGlobalFadeInDuration(metadata.globalFadeInDuration);
+          else setGlobalFadeInDuration(fallbackFade);
+          if (typeof metadata.globalFadeOutDuration === 'number') setGlobalFadeOutDuration(metadata.globalFadeOutDuration);
+          else setGlobalFadeOutDuration(fallbackFade);
           if (metadata.playbackMode === 'SWITCH' || metadata.playbackMode === 'MIX') setPlaybackMode(metadata.playbackMode);
           if (metadata.padCount === 10 || metadata.padCount === 20) setPadCount(metadata.padCount);
 
@@ -3000,12 +3030,18 @@
 
                 <button
                   type="button"
-                  onClick={() => { setIsEditMode((v) => !v); setSwapSourceId(null); }}
+                  onClick={() => {
+                    setIsEditMode((v) => {
+                      if (v) setSwapSourceId(null);
+                      return !v;
+                    });
+                  }}
                   className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold border flex items-center gap-1 transition-all ${
                     isEditMode
-                      ? 'bg-amber-500 text-slate-950 border-amber-300 shadow-[0_0_16px_rgba(245,158,11,0.45)]'
+                      ? 'bg-amber-500 border-amber-300 text-slate-950 shadow-[0_0_12px_rgba(245,158,11,0.45)]'
                       : 'bg-slate-800/80 hover:bg-slate-700 border-white/10 text-slate-300'
                   }`}
+                  title="パッドの並べ替え・削除モード"
                 >
                   <IconMove size={12} /> EDIT
                 </button>
@@ -3013,34 +3049,35 @@
                 <button
                   type="button"
                   onClick={handleExportProject}
-                  className="px-2.5 py-1.5 rounded-xl text-[11px] font-bold bg-slate-800/80 hover:bg-slate-700 border border-white/10 text-slate-200 flex items-center gap-1"
-                  title="プロジェクト保存 (.tsp)"
+                  className="px-2.5 py-1.5 rounded-xl text-[11px] font-bold bg-slate-800/80 hover:bg-slate-700 border border-white/10 text-sky-300 flex items-center gap-1 transition-all"
+                  title="プロジェクトを .tsp ファイルとして保存"
                 >
-                  <IconSave size={12} /> <span className="hidden sm:inline">SAVE</span>
+                  <IconSave size={12} /> SAVE
                 </button>
 
                 <button
                   type="button"
                   onClick={() => projectInputRef.current?.click()}
-                  className="px-2.5 py-1.5 rounded-xl text-[11px] font-bold bg-slate-800/80 hover:bg-slate-700 border border-white/10 text-slate-200 flex items-center gap-1"
-                  title="プロジェクト読込 (.tsp)"
+                  className="px-2.5 py-1.5 rounded-xl text-[11px] font-bold bg-slate-800/80 hover:bg-slate-700 border border-white/10 text-emerald-300 flex items-center gap-1 transition-all"
+                  title="保存した .tsp ファイルを読み込み"
                 >
-                  <IconFolderOpen size={12} /> <span className="hidden sm:inline">LOAD</span>
+                  <IconFolderOpen size={12} /> LOAD
                 </button>
 
                 <button
                   type="button"
                   onClick={() => setShowManual(true)}
-                  className="p-1.5 rounded-xl bg-slate-800/80 hover:bg-slate-700 border border-white/10 text-slate-300"
-                  title="操作マニュアル"
+                  className="p-1.5 rounded-xl bg-slate-800/80 hover:bg-slate-700 border border-white/10 text-slate-300 hover:text-white transition-all"
+                  title="操作マニュアルを表示"
+                  aria-label="操作マニュアル"
                 >
                   <IconHelpCircle size={15} />
                 </button>
               </div>
             </div>
 
-            {/* Row 2: Playback Modes & Fade Controls */}
-            <div className="flex flex-wrap items-center justify-center gap-2 sm:gap-3 bg-[#06090f]/80 px-2.5 py-1.5 rounded-xl border border-white/[0.06]">
+            {/* Row 2: Playback Modes & Independent Fade In / Out Controls */}
+            <div className="flex flex-wrap items-center justify-center gap-2 sm:gap-2.5 bg-[#06090f]/80 px-2.5 py-1.5 rounded-xl border border-white/[0.06]">
               <div className="flex items-center gap-1.5">
                 <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Mode</span>
                 <div className="flex bg-[#0d1320] rounded-lg p-0.5 border border-white/10">
@@ -3065,7 +3102,8 @@
                 </div>
               </div>
 
-              <div className="flex items-center gap-1.5">
+              {/* Start Mode + Dedicated Fade In Time */}
+              <div className="flex flex-wrap items-center gap-1.5 bg-[#0a101b]/90 px-2 py-1 rounded-xl border border-white/[0.06]">
                 <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Start</span>
                 <div className="flex bg-[#0d1320] rounded-lg p-0.5 border border-white/10">
                   <button
@@ -3087,9 +3125,46 @@
                     <IconLayers size={10} /> FADE
                   </button>
                 </div>
+                <div className={`flex items-center gap-1 transition-opacity ${startMode === 'FADE' ? 'opacity-100' : 'opacity-45'}`}>
+                  <span className="text-[9px] font-bold uppercase tracking-wider text-sky-400/90 ml-0.5">In</span>
+                  <div className="flex bg-[#0d1320] rounded-lg border border-white/10 overflow-hidden">
+                    {FADE_DURATIONS.map((dur) => (
+                      <button
+                        key={`fi-${dur}`}
+                        type="button"
+                        onClick={() => setGlobalFadeInDuration(dur)}
+                        className={`px-1.5 sm:px-2 py-1 text-[10px] font-mono-num font-bold border-r border-white/[0.08] last:border-0 transition-colors ${
+                          Math.abs(globalFadeInDuration - dur) < 0.01
+                            ? 'bg-sky-500/25 text-sky-300'
+                            : 'text-slate-500 hover:bg-slate-800 hover:text-slate-200'
+                        }`}
+                      >
+                        {dur}s
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex items-center gap-0.5">
+                    <input
+                      type="number"
+                      min="0"
+                      max="15"
+                      step="0.1"
+                      value={globalFadeInDuration}
+                      onChange={(e) => {
+                        const v = parseFloat(e.target.value);
+                        if (Number.isFinite(v) && v >= 0 && v <= 15) setGlobalFadeInDuration(v);
+                      }}
+                      aria-label="Start Fade In 時間（秒）"
+                      className="w-12 bg-[#0d1320] border border-white/10 rounded-lg px-1 py-1 text-[10px] font-mono-num text-center text-white"
+                      title="Start時のFade In時間（秒）を直接入力"
+                    />
+                    <span className="text-[9px] font-mono-num text-slate-400">s</span>
+                  </div>
+                </div>
               </div>
 
-              <div className="flex items-center gap-1.5">
+              {/* Stop Mode + Dedicated Fade Out Time */}
+              <div className="flex flex-wrap items-center gap-1.5 bg-[#0a101b]/90 px-2 py-1 rounded-xl border border-white/[0.06]">
                 <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Stop</span>
                 <div className="flex bg-[#0d1320] rounded-lg p-0.5 border border-white/10">
                   <button
@@ -3111,39 +3186,42 @@
                     <IconLayers size={10} /> FADE
                   </button>
                 </div>
-              </div>
-
-              <div className="flex items-center gap-1">
-                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 mr-0.5">Fade</span>
-                <div className="flex bg-[#0d1320] rounded-lg border border-white/10 overflow-hidden">
-                  {FADE_DURATIONS.map((dur) => (
-                    <button
-                      key={dur}
-                      type="button"
-                      onClick={() => setGlobalFadeDuration(dur)}
-                      className={`px-2 py-1 text-[10px] font-mono-num font-bold border-r border-white/[0.08] last:border-0 transition-colors ${
-                        Math.abs(globalFadeDuration - dur) < 0.01
-                          ? 'bg-sky-500/25 text-sky-300'
-                          : 'text-slate-500 hover:bg-slate-800 hover:text-slate-200'
-                      }`}
-                    >
-                      {dur}s
-                    </button>
-                  ))}
+                <div className={`flex items-center gap-1 transition-opacity ${stopMode === 'FADE' ? 'opacity-100' : 'opacity-45'}`}>
+                  <span className="text-[9px] font-bold uppercase tracking-wider text-sky-400/90 ml-0.5">Out</span>
+                  <div className="flex bg-[#0d1320] rounded-lg border border-white/10 overflow-hidden">
+                    {FADE_DURATIONS.map((dur) => (
+                      <button
+                        key={`fo-${dur}`}
+                        type="button"
+                        onClick={() => setGlobalFadeOutDuration(dur)}
+                        className={`px-1.5 sm:px-2 py-1 text-[10px] font-mono-num font-bold border-r border-white/[0.08] last:border-0 transition-colors ${
+                          Math.abs(globalFadeOutDuration - dur) < 0.01
+                            ? 'bg-sky-500/25 text-sky-300'
+                            : 'text-slate-500 hover:bg-slate-800 hover:text-slate-200'
+                        }`}
+                      >
+                        {dur}s
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex items-center gap-0.5">
+                    <input
+                      type="number"
+                      min="0"
+                      max="15"
+                      step="0.1"
+                      value={globalFadeOutDuration}
+                      onChange={(e) => {
+                        const v = parseFloat(e.target.value);
+                        if (Number.isFinite(v) && v >= 0 && v <= 15) setGlobalFadeOutDuration(v);
+                      }}
+                      aria-label="Stop Fade Out 時間（秒）"
+                      className="w-12 bg-[#0d1320] border border-white/10 rounded-lg px-1 py-1 text-[10px] font-mono-num text-center text-white"
+                      title="Stop時のFade Out時間（秒）を直接入力"
+                    />
+                    <span className="text-[9px] font-mono-num text-slate-400">s</span>
+                  </div>
                 </div>
-                <input
-                  type="number"
-                  min="0.1"
-                  max="10"
-                  step="0.1"
-                  value={globalFadeDuration}
-                  onChange={(e) => {
-                    const v = parseFloat(e.target.value);
-                    if (Number.isFinite(v) && v >= 0 && v <= 15) setGlobalFadeDuration(v);
-                  }}
-                  className="w-12 bg-[#0d1320] border border-white/10 rounded-lg px-1.5 py-1 text-[10px] font-mono-num text-center text-white"
-                  title="フェード時間（秒）を直接入力"
-                />
               </div>
             </div>
 
