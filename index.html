@@ -1034,7 +1034,7 @@
       // Default: 'pad' variant (2-row mini console fader strip under each pad)
       return (
         <div
-          className="flex flex-col gap-1 px-2 py-1.5 rounded-xl bg-[#0a0e16]/95 border border-white/[0.08] shadow-[inset_0_1px_5px_rgba(0,0,0,0.65)]"
+          className="shrink-0 relative z-10 flex flex-col gap-1 px-2 py-1.5 rounded-xl bg-[#0a0e16]/95 border border-white/[0.08] shadow-[inset_0_1px_5px_rgba(0,0,0,0.65)]"
           onClick={(e) => e.stopPropagation()}
         >
           {/* Row 1: Full-width fader + live floating dB readout */}
@@ -1273,7 +1273,7 @@
         : undefined;
 
       return (
-        <div className={`flex flex-col gap-1.5 h-full ${showFader ? 'min-h-[144px] sm:min-h-[156px]' : 'min-h-[104px] sm:min-h-[120px]'}`}>
+        <div className="flex flex-col gap-1.5 h-full min-h-0">
           <div
             ref={padRef}
             style={padStyle}
@@ -1292,7 +1292,7 @@
               const file = e.dataTransfer?.files?.[0];
               if (file) onFileDrop(file);
             }}
-            className={`group flex-1 w-full rounded-2xl border transition-all duration-150 active:scale-[0.985] cursor-pointer relative overflow-hidden flex flex-col items-center justify-center p-2.5 sm:p-3 ${
+            className={`group flex-1 min-h-[76px] w-full rounded-2xl border transition-all duration-150 active:scale-[0.985] cursor-pointer relative overflow-hidden flex flex-col items-center justify-center p-2 sm:p-2.5 ${
               !hasAudio
                 ? 'bg-[#0b0f18]/75 border-dashed hover:bg-[#101827]/85 shadow-[inset_0_2px_10px_rgba(0,0,0,0.45)]'
                 : ''
@@ -1419,35 +1419,37 @@
                 </span>
               </div>
             ) : (
-              <div className="w-full text-center pointer-events-none mt-4 mb-3 px-1">
+              <div className="w-full text-center pointer-events-none mt-3.5 mb-2 px-1">
                 <div className="font-bold text-sm sm:text-[15px] text-white leading-tight break-words line-clamp-2 drop-shadow-[0_2px_4px_rgba(0,0,0,0.8)]">
                   {pad.name}
                 </div>
 
                 {/* Live State Badge */}
-                <div className="mt-1.5 h-4 flex items-center justify-center gap-1.5">
-                  {playingInfo ? (
-                    <span
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9px] font-mono-num font-bold uppercase tracking-wider text-white border border-white/20"
-                      style={{ backgroundColor: isEndingSoon ? 'rgba(239,68,68,0.8)' : 'rgba(0,0,0,0.45)' }}
-                    >
-                      <span className="inline-flex items-end gap-[2px] h-2.5">
-                        <span className="w-[2px] h-full rounded-full eq-bar" style={{ backgroundColor: isEndingSoon ? '#fecaca' : theme.accent, animationDelay: '0ms' }}></span>
-                        <span className="w-[2px] h-full rounded-full eq-bar" style={{ backgroundColor: isEndingSoon ? '#fecaca' : theme.accent, animationDelay: '180ms' }}></span>
-                        <span className="w-[2px] h-full rounded-full eq-bar" style={{ backgroundColor: isEndingSoon ? '#fecaca' : theme.accent, animationDelay: '90ms' }}></span>
+                {(playingInfo || pausedInfo || isEditMode) && (
+                  <div className="mt-1.5 h-4 flex items-center justify-center gap-1.5">
+                    {playingInfo ? (
+                      <span
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9px] font-mono-num font-bold uppercase tracking-wider text-white border border-white/20"
+                        style={{ backgroundColor: isEndingSoon ? 'rgba(239,68,68,0.8)' : 'rgba(0,0,0,0.45)' }}
+                      >
+                        <span className="inline-flex items-end gap-[2px] h-2.5">
+                          <span className="w-[2px] h-full rounded-full eq-bar" style={{ backgroundColor: isEndingSoon ? '#fecaca' : theme.accent, animationDelay: '0ms' }}></span>
+                          <span className="w-[2px] h-full rounded-full eq-bar" style={{ backgroundColor: isEndingSoon ? '#fecaca' : theme.accent, animationDelay: '180ms' }}></span>
+                          <span className="w-[2px] h-full rounded-full eq-bar" style={{ backgroundColor: isEndingSoon ? '#fecaca' : theme.accent, animationDelay: '90ms' }}></span>
+                        </span>
+                        {isEndingSoon ? 'ENDING' : 'PLAYING'}
                       </span>
-                      {isEndingSoon ? 'ENDING' : 'PLAYING'}
-                    </span>
-                  ) : pausedInfo ? (
-                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9px] font-mono-num font-bold uppercase tracking-wider bg-amber-500/25 text-amber-300 border border-amber-400/50">
-                      <IconPause size={8} /> PAUSED
-                    </span>
-                  ) : isEditMode ? (
-                    <span className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-300/90">
-                      <IconMove size={10} /> {isSwapSelected ? '入替先を選択' : 'タップで入替'}
-                    </span>
-                  ) : null}
-                </div>
+                    ) : pausedInfo ? (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9px] font-mono-num font-bold uppercase tracking-wider bg-amber-500/25 text-amber-300 border border-amber-400/50">
+                        <IconPause size={8} /> PAUSED
+                      </span>
+                    ) : isEditMode ? (
+                      <span className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-300/90">
+                        <IconMove size={10} /> {isSwapSelected ? '入替先を選択' : 'タップで入替'}
+                      </span>
+                    ) : null}
+                  </div>
+                )}
               </div>
             )}
 
@@ -3279,7 +3281,7 @@
       // Main Console UI
       // =======================================================================
       return (
-        <div className="flex flex-col h-screen studio-deck text-slate-100 overflow-hidden select-none relative">
+        <div className="flex flex-col h-full studio-deck text-slate-100 overflow-hidden select-none relative">
           {/* Active Page Ambient Background Glow */}
           <div
             className="absolute inset-0 pointer-events-none z-0 transition-all duration-300"
@@ -3291,9 +3293,9 @@
           {/* HEADER */}
           <header className="flex flex-col gap-2 px-2.5 sm:px-4 py-2 sm:py-2.5 bg-[#0b0f17]/92 backdrop-blur-xl border-b border-white/[0.08] shadow-[0_10px_32px_rgba(0,0,0,0.55)] z-20 shrink-0">
             {/* Row 1: Brand + BIG Horizontal Master LED Meter (Top-Left) + Clock & Utility Buttons */}
-            <div className="flex flex-wrap xl:flex-nowrap items-center justify-between gap-2 min-w-0 w-full">
+            <div className="flex flex-wrap lg:flex-nowrap items-center justify-between gap-2 min-w-0 w-full">
               {/* Top-Left Cluster: Logo + Horizontal Master Meter */}
-              <div className="flex items-center gap-2.5 sm:gap-3 w-full xl:w-auto xl:flex-1 min-w-0">
+              <div className="flex items-center gap-2.5 sm:gap-3 w-full lg:w-auto lg:flex-1 min-w-0">
                 <div className="flex items-center gap-2 shrink-0 pr-1">
                   <div
                     className="w-9 h-9 rounded-xl flex items-center justify-center border shadow-inner"
@@ -3320,7 +3322,7 @@
               </div>
 
               {/* Right Cluster: Clock + Horizontally Scrollable Action Buttons */}
-              <div className="menu-scroll flex flex-nowrap items-center gap-1.5 w-full xl:w-auto max-w-full min-w-0 overflow-x-auto touch-pan-x py-0.5 pr-1">
+              <div className="menu-scroll flex flex-nowrap items-center gap-1.5 w-full lg:w-auto max-w-full min-w-0 overflow-x-auto touch-pan-x py-0.5 pr-1">
                 <div className="hidden md:flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-[#05080f] border border-white/[0.09] font-mono-num text-xs font-bold text-sky-300 shadow-inner shrink-0 whitespace-nowrap">
                   <IconClock size={12} className="text-slate-400" />
                   <span>{clockStr}</span>
@@ -3878,10 +3880,10 @@
           </header>
 
           {/* MAIN CONTENT: PAD GRID + PLAYLIST SIDEBAR */}
-          <div className="flex flex-1 overflow-hidden relative z-10">
-            <main className={`flex-1 p-2.5 sm:p-4 overflow-y-auto transition-all ${isEditMode ? 'ring-2 ring-inset ring-amber-500/60 bg-amber-500/[0.04]' : ''}`}>
+          <div className="flex flex-1 min-h-0 overflow-hidden relative z-10">
+            <main className={`flex-1 min-h-0 flex flex-col p-2 sm:p-3.5 overflow-y-auto transition-all ${isEditMode ? 'ring-2 ring-inset ring-amber-500/60 bg-amber-500/[0.04]' : ''}`}>
               {isEditMode && (
-                <div className="max-w-7xl mx-auto mb-2.5 px-3 py-1.5 rounded-xl bg-amber-500/15 border border-amber-400/40 text-amber-200 text-xs flex items-center justify-between">
+                <div className="w-full max-w-7xl mx-auto mb-2.5 shrink-0 px-3 py-1.5 rounded-xl bg-amber-500/15 border border-amber-400/40 text-amber-200 text-xs flex items-center justify-between">
                   <span className="font-bold">
                     EDITモード：{swapSourceId !== null ? `「${pads[swapSourceId]?.name}」を選択中 — 入れ替え先をタップ（ページ切替も可）` : 'パッドをタップして入れ替え / ゴミ箱で削除'}
                   </span>
@@ -3897,11 +3899,16 @@
                 </div>
               )}
 
-              <div className={`grid gap-2.5 sm:gap-3.5 max-w-7xl mx-auto h-full ${
-                padCount === 10
-                  ? 'grid-cols-2 sm:grid-cols-5 auto-rows-fr sm:max-h-[760px]'
-                  : 'grid-cols-2 sm:grid-cols-4 md:grid-cols-5 auto-rows-fr'
-              }`}>
+              <div
+                style={{
+                  gridAutoRows: showFaders ? 'minmax(148px, 1fr)' : 'minmax(102px, 1fr)'
+                }}
+                className={`w-full max-w-7xl mx-auto flex-auto shrink-0 min-h-min grid gap-2 sm:gap-3 ${
+                  padCount === 10
+                    ? 'grid-cols-2 sm:grid-cols-5 sm:max-h-[760px]'
+                    : 'grid-cols-2 sm:grid-cols-4 md:grid-cols-5'
+                }`}
+              >
                 {visiblePads.map((pad) => (
                   <PadBase
                     key={pad.id}
