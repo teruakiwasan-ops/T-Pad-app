@@ -258,8 +258,8 @@
       { id: 3, name: 'Page 4', color: 'violet' }
     ];
 
-    // Atomic idle playlist state to guarantee uid/status consistency
-    const IDLE_PLAYLIST_STATE = Object.freeze({ status: 'idle', activeUid: null });
+    // Atomic idle playlist state to guarantee uid/status/session consistency
+    const IDLE_PLAYLIST_STATE = Object.freeze({ status: 'idle', activeUid: null, sessionId: null });
     const IDLE_OPERATION = Object.freeze({ id: 0, kind: 'idle', label: '', blocking: false });
     const PLAYLIST_ALLOWED_TRANSITIONS = Object.freeze({
       idle: ['idle', 'switching', 'playing'],
@@ -363,6 +363,17 @@
 
     const isPlaylistOwnedPaused = (entry) =>
       !!(entry && (entry.fromPlaylist || entry.playlistSessionId != null || entry.playlistEntryUid != null));
+
+    // Strict ownership check for the CURRENT active playlist session (requires BOTH sessionId AND entry uid)
+    const isActivePlaylistOwner = (entry, playbackState) => {
+      if (!entry || !playbackState || playbackState.status === 'idle') return false;
+      return (
+        entry.playlistSessionId != null &&
+        entry.playlistSessionId === playbackState.sessionId &&
+        entry.playlistEntryUid != null &&
+        entry.playlistEntryUid === playbackState.activeUid
+      );
+    };
 
     const isPlayableEntry = (entry, padsList) => {
       if (!entry || !Number.isInteger(entry.padId)) return false;
@@ -3632,7 +3643,7 @@
         setCurrentPage(safeIdx);
       }, []);
 
-      // Persist UI preferences
+      // Persist UI preferences and pad metadata after hydration completes
       useEffect(() => { safeLocalSet('tpad_pages_v2', pages); }, [pages]);
       useEffect(() => { safeLocalSet('tpad_gridSize_v2', gridSize); }, [gridSize]);
       useEffect(() => { safeLocalSet('tpad_showFaders_v2', showFaders); }, [showFaders]);
@@ -3647,6 +3658,11 @@
       }, [stopTransition]);
       useEffect(() => {
         if (!hasHydratedRef.current) return;
+        syncPadsMeta(pads);
+      }, [pads, syncPadsMeta]);
+
+      useEffect(() => {
+        if (!hasHydratedRef.current) return;
         const okV3 = safeLocalSet(STORAGE_KEY_PLAYLIST_V3, playlistItems);
         const okV2 = safeLocalSet(STORAGE_KEY_PLAYLIST_V2, playlistItems.map((item) => item.padId));
         const okLoop = safeLocalSet('tpad_playlistLoop_v2', playlistLoop);
@@ -3659,47 +3675,63 @@
         }
       }, [playlistItems, playlistLoop]);
 
-      // Persist truthful pad metadata whenever pads change after hydration
-      useEffect(() => {
-        if (!hasHydratedRef.current) return;
-        syncPadsMeta(pads);
-      }, [pads, syncPadsMeta]);
-
-      const updateStartTransition = useCallback((nextMode, nextDuration) => {
-        const normalized = normalizeTransitionConfig(nextMode, nextDuration, 0.5);
-        startTransitionRef.current = normalized;
-        setStartTransition(normalized);
+      const updateStartTransition = useCallback((mode, duration) => {
+        const next = normalizeTransitionConfig(mode, duration, startTransitionRef.current.duration);
+        startTransitionRef.current = next;
+        setStartTransition(next);
       }, []);
 
-      const updateStopTransition = useCallback((nextMode, nextDuration) => {
-        const normalized = normalizeTransitionConfig(nextMode, nextDuration, 0.5);
-        stopTransitionRef.current = normalized;
-        setStopTransition(normalized);
+      const updateStopTransition = useCallback((mode, duration) => {
+        const next = normalizeTransitionConfig(mode, duration, stopTransitionRef.current.duration);
+        stopTransitionRef.current = next;
+        setStopTransition(next);
       }, []);
 
-      // Explicit playlist state-machine transition guard (rejects stale sessions and invalid edges)
+      // Explicit playlist state-machine transition guard (rejects stale sessions, mismatched uids, and invalid edges)
       const setPlaylistPlaybackAtomic = useCallback((status, activeUid = null, options = {}) => {
-        const { expectedSession = null } = options;
-        if (expectedSession !== null && expectedSession !== playlistSessionRef.current) {
+        const { expectedSession = null, expectedUid = null, sessionId = null } = options;
+        const cur = playlistPlaybackRef.current;
+        if (expectedSession !== null) {
+          if (expectedSession !== playlistSessionRef.current || cur.sessionId !== expectedSession) {
+            return false;
+          }
+        }
+        if (expectedUid !== null && cur.activeUid !== expectedUid) {
           return false;
         }
-        const cur = playlistPlaybackRef.current;
         const allowed = PLAYLIST_ALLOWED_TRANSITIONS[cur.status] || ['idle'];
         if (!allowed.includes(status)) {
           console.warn(`[T-PAD] Invalid playlist transition ignored: ${cur.status} -> ${status}`);
           return false;
         }
+        const nextSessionId = status === 'idle'
+          ? null
+          : (sessionId !== null ? sessionId : (cur.sessionId !== null ? cur.sessionId : playlistSessionRef.current));
         const next = status === 'idle' || (status !== 'stopping' && !activeUid)
           ? IDLE_PLAYLIST_STATE
-          : { status, activeUid };
+          : { status, activeUid, sessionId: nextSessionId };
         playlistPlaybackRef.current = next;
         setPlaylistPlayback(next);
         return true;
       }, []);
 
-      const resetPlaylistPlaybackState = useCallback(() => {
+      const resetPlaylistPlaybackState = useCallback((expectedSession = null, expectedUid = null) => {
+        const cur = playlistPlaybackRef.current;
+        if (expectedSession !== null) {
+          if (expectedSession !== playlistSessionRef.current || cur.sessionId !== expectedSession) {
+            return false;
+          }
+        }
+        if (expectedUid !== null && cur.activeUid !== expectedUid) {
+          return false;
+        }
         playlistSessionRef.current += 1;
-        setPlaylistPlaybackAtomic('idle', null);
+        const ok = setPlaylistPlaybackAtomic('idle', null);
+        if (!ok) {
+          playlistPlaybackRef.current = IDLE_PLAYLIST_STATE;
+          setPlaylistPlayback(IDLE_PLAYLIST_STATE);
+        }
+        return true;
       }, [setPlaylistPlaybackAtomic]);
 
       // =======================================================================
@@ -3837,7 +3869,11 @@
                 );
                 if (isPermanentCodecErr || prevDecodeFails >= 1) {
                   // Stop repeating boot error dialogs for permanently unreadable/corrupt blobs and free quota
-                  enqueuePadStorageTask(i, () => safeStorage.del(`padBlob_${i}`)).catch(() => {});
+                  const delVersion = bumpPadStorageVersion(i);
+                  enqueuePadStorageTask(i, async () => {
+                    if ((padStorageVersionRef.current.get(i) || 0) !== delVersion) return;
+                    await safeStorage.del(`padBlob_${i}`);
+                  }).catch(() => {});
                   failedRestores.push({
                     slotLabel,
                     name: padLabel,
@@ -3887,7 +3923,7 @@
             danger: true
           });
         }
-      }, [beginOperation, isCurrentOperation, endOperation, enqueuePadStorageTask, reportStorageIssue, syncPadsMeta]);
+      }, [beginOperation, isCurrentOperation, endOperation, bumpPadStorageVersion, enqueuePadStorageTask, reportStorageIssue, syncPadsMeta]);
 
       const initAudio = useCallback(() => {
         try {
@@ -4026,24 +4062,25 @@
       const cleanupPadNode = useCallback((padId, expectedToken = null, options = {}) => {
         const { clearPaused = true, resetPlaylistIfOwned = false } = options;
         const current = activeAudioNodes.current[padId];
+
+        // Strict token guard: a stale timer/onended must NEVER touch a newer node, paused entry, or playlist session
+        if (expectedToken !== null && (!current || current.token !== expectedToken)) {
+          updatePlayingPads((prev) => {
+            const entry = prev[padId];
+            if (!entry || entry.token !== expectedToken) return prev;
+            const next = { ...prev };
+            delete next[padId];
+            return next;
+          });
+          return;
+        }
+
+        const curPb = playlistPlaybackRef.current;
         const pausedEntry = pausedPadsRef.current[padId];
-        const curSession = playlistSessionRef.current;
-        const curActiveUid = playlistPlaybackRef.current.activeUid;
+        const matchesActivePlaylist = isActivePlaylistOwner(current, curPb);
+        const matchesPausedPlaylist = expectedToken === null && clearPaused && isActivePlaylistOwner(pausedEntry, curPb);
 
-        const matchesActivePlaylist = !!(
-          current &&
-          (expectedToken === null || current.token === expectedToken) &&
-          ((current.playlistSessionId !== null && current.playlistSessionId === curSession) ||
-            (current.playlistEntryUid && current.playlistEntryUid === curActiveUid))
-        );
-        const matchesPausedPlaylist = !!(
-          clearPaused &&
-          pausedEntry &&
-          ((pausedEntry.playlistSessionId !== null && pausedEntry.playlistSessionId === curSession) ||
-            (pausedEntry.playlistEntryUid && pausedEntry.playlistEntryUid === curActiveUid))
-        );
-
-        if (current && (expectedToken === null || current.token === expectedToken)) {
+        if (current) {
           delete activeAudioNodes.current[padId];
           releaseAudioNode(current, { mode: 'immediate' });
         }
@@ -4066,12 +4103,8 @@
           });
         }
 
-        if (
-          resetPlaylistIfOwned &&
-          (matchesActivePlaylist || matchesPausedPlaylist) &&
-          playlistPlaybackRef.current.status !== 'idle'
-        ) {
-          resetPlaylistPlaybackState();
+        if (resetPlaylistIfOwned && (matchesActivePlaylist || matchesPausedPlaylist)) {
+          resetPlaylistPlaybackState(curPb.sessionId, curPb.activeUid);
         }
       }, [releaseAudioNode, updatePlayingPads, updatePausedPads, resetPlaylistPlaybackState]);
 
@@ -4091,20 +4124,21 @@
       }, [releaseAudioNode]);
 
       const stopPad = useCallback((padId, mode = stopTransitionRef.current.mode, fadeSec = stopTransitionRef.current.duration, options = {}) => {
-        const { immediate = false, clearPaused = true } = options;
+        const { immediate = false, clearPaused = true, expectedToken = null } = options;
         const ctx = audioCtxRef.current;
         const node = activeAudioNodes.current[padId];
 
+        // Token-scoped stop must never touch a replacement node or paused entry
+        if (expectedToken !== null && (!node || node.token !== expectedToken)) {
+          return;
+        }
+
         if (!node || !ctx) {
           if (clearPaused) {
+            const curPb = playlistPlaybackRef.current;
             const pausedEntry = pausedPadsRef.current[padId];
-            if (
-              pausedEntry &&
-              pausedEntry.playlistSessionId !== null &&
-              pausedEntry.playlistSessionId === playlistSessionRef.current &&
-              playlistPlaybackRef.current.status !== 'idle'
-            ) {
-              resetPlaylistPlaybackState();
+            if (isActivePlaylistOwner(pausedEntry, curPb)) {
+              resetPlaylistPlaybackState(curPb.sessionId, curPb.activeUid);
             }
             updatePausedPads((prev) => {
               if (!prev[padId]) return prev;
@@ -4140,13 +4174,8 @@
           return;
         }
 
-        const ownsActivePlaylist = !!(
-          ((node.playlistSessionId !== null && node.playlistSessionId === playlistSessionRef.current) ||
-            (node.playlistEntryUid && node.playlistEntryUid === playlistPlaybackRef.current.activeUid)) &&
-          playlistPlaybackRef.current.status !== 'idle'
-        );
-        if (ownsActivePlaylist) {
-          resetPlaylistPlaybackState();
+        if (isActivePlaylistOwner(node, playlistPlaybackRef.current)) {
+          resetPlaylistPlaybackState(node.playlistSessionId, node.playlistEntryUid);
         }
 
         if (node.fallbackTimer) {
@@ -4172,55 +4201,49 @@
 
       // Stop ONLY playlist-owned active/paused entries without interrupting standalone pads
       const stopPlaylistOnly = useCallback((mode = 'CUT', fadeSec = 0) => {
-        const curSession = playlistSessionRef.current;
-        const curActiveUid = playlistPlaybackRef.current.activeUid;
+        const curPb = playlistPlaybackRef.current;
+        const curSession = curPb.sessionId;
+        const curActiveUid = curPb.activeUid;
         const effectiveFade = getEffectiveFadeDuration(mode, fadeSec);
         const forceImmediate = effectiveFade <= 0;
 
-        if (playlistPlaybackRef.current.status !== 'idle') {
-          setPlaylistPlaybackAtomic('stopping', curActiveUid, { expectedSession: curSession });
+        if (curPb.status !== 'idle' && curSession !== null) {
+          setPlaylistPlaybackAtomic('stopping', curActiveUid, {
+            expectedSession: curSession,
+            expectedUid: curActiveUid
+          });
         }
 
-        const targetActiveIds = [];
+        const targetActiveNodes = [];
         Object.keys(activeAudioNodes.current).forEach((k) => {
           const id = parseInt(k, 10);
           const node = activeAudioNodes.current[id];
-          if (
-            node &&
-            (isPlaylistOwnedNode(node) ||
-              (curSession && node.playlistSessionId === curSession) ||
-              (curActiveUid && node.playlistEntryUid === curActiveUid))
-          ) {
-            targetActiveIds.push(id);
+          if (node && isPlaylistOwnedNode(node)) {
+            targetActiveNodes.push({ id, token: node.token });
           }
         });
 
-        const targetPausedIds = [];
+        const targetPausedEntries = [];
         Object.keys(pausedPadsRef.current).forEach((k) => {
           const id = parseInt(k, 10);
           const entry = pausedPadsRef.current[id];
-          if (
-            entry &&
-            (isPlaylistOwnedPaused(entry) ||
-              (curSession && entry.playlistSessionId === curSession) ||
-              (curActiveUid && entry.playlistEntryUid === curActiveUid))
-          ) {
-            targetPausedIds.push(id);
+          if (entry && isPlaylistOwnedPaused(entry)) {
+            targetPausedEntries.push({ id, entry });
           }
         });
 
         resetPlaylistPlaybackState();
 
-        targetActiveIds.forEach((id) => {
-          stopPad(id, mode, effectiveFade, { immediate: forceImmediate, clearPaused: true });
+        targetActiveNodes.forEach(({ id, token }) => {
+          stopPad(id, mode, effectiveFade, { immediate: forceImmediate, clearPaused: true, expectedToken: token });
         });
 
-        if (targetPausedIds.length > 0) {
+        if (targetPausedEntries.length > 0) {
           updatePausedPads((prev) => {
             let changed = false;
             const next = { ...prev };
-            targetPausedIds.forEach((id) => {
-              if (next[id] && isPlaylistOwnedPaused(next[id])) {
+            targetPausedEntries.forEach(({ id, entry }) => {
+              if (next[id] === entry) {
                 delete next[id];
                 changed = true;
               }
@@ -4232,22 +4255,34 @@
 
       const stopAllPads = useCallback((mode = 'CUT', fadeSec = 0, options = {}) => {
         const { clearPaused = true } = options;
-        resetPlaylistPlaybackState();
         const effectiveFade = getEffectiveFadeDuration(mode, fadeSec);
         const forceImmediate = effectiveFade <= 0;
-        const activeIds = Object.keys(activeAudioNodes.current).map((k) => parseInt(k, 10));
-        const pausedIds = clearPaused ? Object.keys(pausedPadsRef.current).map((k) => parseInt(k, 10)) : [];
+        const activeTargets = Object.keys(activeAudioNodes.current).map((k) => {
+          const id = parseInt(k, 10);
+          const node = activeAudioNodes.current[id];
+          return { id, token: node ? node.token : null };
+        });
+        const pausedTargets = clearPaused
+          ? Object.keys(pausedPadsRef.current).map((k) => {
+              const id = parseInt(k, 10);
+              return { id, entry: pausedPadsRef.current[id] };
+            })
+          : [];
 
-        activeIds.forEach((id) => {
-          stopPad(id, mode, effectiveFade, { immediate: forceImmediate, clearPaused });
+        resetPlaylistPlaybackState();
+
+        activeTargets.forEach(({ id, token }) => {
+          if (token !== null) {
+            stopPad(id, mode, effectiveFade, { immediate: forceImmediate, clearPaused, expectedToken: token });
+          }
         });
 
-        if (clearPaused && pausedIds.length > 0) {
+        if (clearPaused && pausedTargets.length > 0) {
           updatePausedPads((prev) => {
             let changed = false;
             const next = { ...prev };
-            pausedIds.forEach((id) => {
-              if (next[id]) {
+            pausedTargets.forEach(({ id, entry }) => {
+              if (next[id] === entry) {
                 delete next[id];
                 changed = true;
               }
@@ -4294,7 +4329,7 @@
         }
 
         const progress = Math.max(0, Math.min(1, (curOffset - node.trimStartSec) / totalDur));
-        const fromPlaylist = node.playlistSessionId !== null && node.playlistSessionId === playlistSessionRef.current;
+        const fromPlaylist = isActivePlaylistOwner(node, playlistPlaybackRef.current);
         const activeSessionId = fromPlaylist ? node.playlistSessionId : null;
         const playlistEntryUid = fromPlaylist ? node.playlistEntryUid : null;
         const targetToken = node.token;
@@ -4332,32 +4367,27 @@
           }
         }));
 
-        if (
-          fromPlaylist &&
-          playlistEntryUid &&
-          playlistPlaybackRef.current.status !== 'idle' &&
-          playlistPlaybackRef.current.activeUid === playlistEntryUid
-        ) {
-          setPlaylistPlaybackAtomic('paused', playlistEntryUid, { expectedSession: activeSessionId });
+        if (fromPlaylist && playlistEntryUid) {
+          setPlaylistPlaybackAtomic('paused', playlistEntryUid, {
+            expectedSession: activeSessionId,
+            expectedUid: playlistEntryUid
+          });
         }
       }, [cleanupPadNode, releaseAudioNode, updatePlayingPads, updatePausedPads, setPlaylistPlaybackAtomic]);
 
       const stopPausedPad = useCallback((padId) => {
         const pInfo = pausedPadsRef.current[padId];
         if (!pInfo) return;
-        const ownsPlaylist = !!(
-          isPlaylistOwnedPaused(pInfo) &&
-          ((pInfo.playlistSessionId !== null && pInfo.playlistSessionId === playlistSessionRef.current) ||
-            (pInfo.playlistEntryUid && pInfo.playlistEntryUid === playlistPlaybackRef.current.activeUid))
-        );
+        const curPb = playlistPlaybackRef.current;
+        const ownsPlaylist = isActivePlaylistOwner(pInfo, curPb);
         updatePausedPads((prev) => {
-          if (!prev[padId]) return prev;
+          if (prev[padId] !== pInfo) return prev;
           const next = { ...prev };
           delete next[padId];
           return next;
         });
-        if (ownsPlaylist && playlistPlaybackRef.current.status !== 'idle') {
-          resetPlaylistPlaybackState();
+        if (ownsPlaylist) {
+          resetPlaylistPlaybackState(curPb.sessionId, curPb.activeUid);
         }
       }, [updatePausedPads, resetPlaylistPlaybackState]);
 
@@ -4387,26 +4417,27 @@
 
         // SWITCH mode: stop other actively playing pads, while preserving manually paused pads
         if (curMode === 'SWITCH' && !ignoreMode) {
+          const curPb = playlistPlaybackRef.current;
+          const otherTargets = [];
           let interruptedActivePlaylist = false;
-          const curSession = playlistSessionRef.current;
-          const curActiveUid = playlistPlaybackRef.current.activeUid;
           Object.keys(activeAudioNodes.current).forEach((idStr) => {
             const otherId = parseInt(idStr, 10);
             if (otherId !== padId) {
               const otherNode = activeAudioNodes.current[otherId];
-              if (
-                otherNode &&
-                ((otherNode.playlistSessionId !== null && otherNode.playlistSessionId === curSession) ||
-                  (otherNode.playlistEntryUid && otherNode.playlistEntryUid === curActiveUid))
-              ) {
-                interruptedActivePlaylist = true;
+              if (otherNode) {
+                if (isActivePlaylistOwner(otherNode, curPb)) {
+                  interruptedActivePlaylist = true;
+                }
+                otherTargets.push({ id: otherId, token: otherNode.token });
               }
-              stopPad(otherId, curStop.mode, curStop.duration, { clearPaused: true });
             }
           });
-          if (interruptedActivePlaylist && playlistPlaybackRef.current.status !== 'idle') {
-            resetPlaylistPlaybackState();
+          if (interruptedActivePlaylist) {
+            resetPlaylistPlaybackState(curPb.sessionId, curPb.activeUid);
           }
+          otherTargets.forEach(({ id, token }) => {
+            stopPad(id, curStop.mode, curStop.duration, { clearPaused: true, expectedToken: token });
+          });
         }
 
         // Cleanly tear down any existing active node or paused snapshot on THIS pad
@@ -4533,7 +4564,13 @@
 
             cleanupPadNode(padId, token, { clearPaused: !wasPausing });
 
-            if (!wasPausing && !wasStopping && pSession !== null && pSession === playlistSessionRef.current) {
+            const curPbAfter = playlistPlaybackRef.current;
+            if (
+              !wasPausing &&
+              !wasStopping &&
+              curPbAfter.status === 'playing' &&
+              isActivePlaylistOwner(current, curPbAfter)
+            ) {
               const list = playlistItemsRef.current;
               const visitedUids = new Set();
               if (pUid) visitedUids.add(pUid);
@@ -4543,6 +4580,12 @@
               const skippedNames = [];
 
               for (let attempt = 0; attempt < list.length; attempt++) {
+                if (
+                  playlistSessionRef.current !== pSession ||
+                  playlistPlaybackRef.current.sessionId !== pSession
+                ) {
+                  break;
+                }
                 const nextIdx = findNextPlayableIndex(list, padsRef.current, searchFromIdx, playlistLoopRef.current);
                 if (nextIdx === -1) break;
                 const candidate = list[nextIdx];
@@ -4568,7 +4611,7 @@
                 const hadUnloadedAfter =
                   finishedIdx !== -1 &&
                   list.slice(finishedIdx + 1).some((item) => !isPlayableEntry(item, padsRef.current));
-                resetPlaylistPlaybackState();
+                resetPlaylistPlaybackState(pSession);
                 if (skippedNames.length > 0) {
                   showToast(
                     `次の曲を再生できないためプレイリストを停止しました（${skippedNames.join('、')}）`,
@@ -4649,44 +4692,69 @@
       // Direct exact-index playlist runner (rejects stale session calls to prevent state corruption)
       const playPlaylistExact = useCallback((targetIdx, existingSession = null, options = {}) => {
         const { resetOnFail = true } = options;
-        if (existingSession !== null && existingSession !== playlistSessionRef.current) {
-          return false;
+        if (existingSession !== null) {
+          const curPb = playlistPlaybackRef.current;
+          if (
+            existingSession !== playlistSessionRef.current ||
+            curPb.sessionId !== existingSession ||
+            curPb.status === 'idle'
+          ) {
+            return false;
+          }
         }
         const list = playlistItemsRef.current;
         const entry = targetIdx >= 0 && targetIdx < list.length ? list[targetIdx] : null;
         if (!isPlayableEntry(entry, padsRef.current)) {
           if (resetOnFail) {
-            resetPlaylistPlaybackState();
+            resetPlaylistPlaybackState(existingSession);
             showToast('再生可能な音源がプレイリスト内にありません', 'error');
           }
           return false;
         }
 
-        const session = existingSession !== null ? existingSession : ++playlistSessionRef.current;
-        setPlaylistPlaybackAtomic('switching', entry.uid, { expectedSession: session });
+        const isNewSession = existingSession === null;
+        const session = isNewSession ? ++playlistSessionRef.current : existingSession;
+        const switched = isNewSession
+          ? setPlaylistPlaybackAtomic('switching', entry.uid, { sessionId: session })
+          : setPlaylistPlaybackAtomic('switching', entry.uid, { expectedSession: session });
+        if (!switched) return false;
 
-        if (existingSession === null) {
+        if (isNewSession) {
           // Stop ALL playlist-owned active/paused entries; only stop standalone pads when MODE === 'SWITCH'
           const stopStandaloneActive = playbackModeRef.current === 'SWITCH';
+          const activeTargets = [];
           Object.keys(activeAudioNodes.current).forEach((k) => {
             const id = parseInt(k, 10);
             const node = activeAudioNodes.current[id];
-            if (stopStandaloneActive || isPlaylistOwnedNode(node)) {
-              stopPad(id, 'CUT', 0, { immediate: true });
+            if (node && (stopStandaloneActive || isPlaylistOwnedNode(node))) {
+              activeTargets.push({ id, token: node.token });
             }
           });
-          updatePausedPads((prev) => {
-            let changed = false;
-            const next = {};
-            Object.keys(prev).forEach((k) => {
-              if (isPlaylistOwnedPaused(prev[k])) {
-                changed = true;
-              } else {
-                next[k] = prev[k];
-              }
-            });
-            return changed ? next : prev;
+          const pausedTargets = [];
+          Object.keys(pausedPadsRef.current).forEach((k) => {
+            const id = parseInt(k, 10);
+            const pausedEntry = pausedPadsRef.current[id];
+            if (pausedEntry && isPlaylistOwnedPaused(pausedEntry)) {
+              pausedTargets.push({ id, entry: pausedEntry });
+            }
           });
+
+          activeTargets.forEach(({ id, token }) => {
+            stopPad(id, 'CUT', 0, { immediate: true, expectedToken: token });
+          });
+          if (pausedTargets.length > 0) {
+            updatePausedPads((prev) => {
+              let changed = false;
+              const next = { ...prev };
+              pausedTargets.forEach(({ id, entry: captured }) => {
+                if (next[id] === captured) {
+                  delete next[id];
+                  changed = true;
+                }
+              });
+              return changed ? next : prev;
+            });
+          }
         }
 
         const ok = startPadPlayback(entry.padId, {
@@ -4695,9 +4763,12 @@
           ignoreMode: true
         });
         if (ok) {
-          setPlaylistPlaybackAtomic('playing', entry.uid, { expectedSession: session });
+          setPlaylistPlaybackAtomic('playing', entry.uid, {
+            expectedSession: session,
+            expectedUid: entry.uid
+          });
         } else if (resetOnFail) {
-          resetPlaylistPlaybackState();
+          resetPlaylistPlaybackState(session, entry.uid);
         }
         return ok;
       }, [stopPad, startPadPlayback, updatePausedPads, setPlaylistPlaybackAtomic, resetPlaylistPlaybackState, showToast]);
@@ -4727,7 +4798,7 @@
         } else if (curIdx !== -1 && isPlayableEntry(list[curIdx], padsRef.current)) {
           playPlaylistExact(curIdx, null);
         } else {
-          resetPlaylistPlaybackState();
+          resetPlaylistPlaybackState(pb.sessionId, pb.activeUid);
         }
       }, [playPlaylistExact, resetPlaylistPlaybackState]);
 
@@ -4773,12 +4844,12 @@
         if (pb.status === 'idle' || !pb.activeUid) return;
         const entry = list.find((item) => item.uid === pb.activeUid);
         if (!entry) {
-          resetPlaylistPlaybackState();
+          resetPlaylistPlaybackState(pb.sessionId, pb.activeUid);
           return;
         }
         if (pb.status === 'paused') {
           const pState = pausedPadsRef.current[entry.padId];
-          const resumeSession = playlistSessionRef.current;
+          const resumeSession = pb.sessionId;
           const ok = startPadPlayback(entry.padId, {
             customOffsetSec: pState ? pState.offsetSec : null,
             isResume: true,
@@ -4787,9 +4858,12 @@
             ignoreMode: true
           });
           if (ok) {
-            setPlaylistPlaybackAtomic('playing', entry.uid, { expectedSession: resumeSession });
+            setPlaylistPlaybackAtomic('playing', entry.uid, {
+              expectedSession: resumeSession,
+              expectedUid: entry.uid
+            });
           } else {
-            resetPlaylistPlaybackState();
+            resetPlaylistPlaybackState(resumeSession, entry.uid);
           }
         } else {
           pausePad(entry.padId);
@@ -4986,12 +5060,14 @@
             ? persistPadBlob(bId, nextB.blob, { syncMeta: false, expectedVersion: verB })
             : removePadBlob(bId, { syncMeta: false, expectedVersion: verB })
         ]).then(([resA, resB]) => {
-          if (resA.stale || resB.stale) return;
+          if (resA.stale && resB.stale) return;
           syncPadsMeta(padsRef.current);
-          if (resA.ok && resB.ok) {
+          const okA = resA.stale || resA.ok;
+          const okB = resB.stale || resB.ok;
+          if (okA && okB) {
             showToast('パッドの位置を入れ替えました', 'success');
           } else {
-            const firstErr = !resA.ok ? resA : resB;
+            const firstErr = !okA ? resA : resB;
             reportStorageIssue(firstErr, 'パッド入れ替えの端末保存に失敗しました');
             showToast('位置を入れ替えましたが、端末保存に失敗しました（SAVE で .tsp 保存を推奨）', 'error', 5500);
           }
@@ -5028,12 +5104,8 @@
 
         const pState = pausedPadsRef.current[padId];
         if (pState) {
-          const isPlaylistOwned = !!(
-            isPlaylistOwnedPaused(pState) &&
-            pState.playlistSessionId !== null &&
-            pState.playlistSessionId === playlistSessionRef.current &&
-            pState.playlistEntryUid
-          );
+          const curPb = playlistPlaybackRef.current;
+          const isPlaylistOwned = curPb.status === 'paused' && isActivePlaylistOwner(pState, curPb);
           const ok = startPadPlayback(padId, {
             customOffsetSec: pState.offsetSec,
             isResume: true,
@@ -5043,9 +5115,12 @@
           });
           if (isPlaylistOwned) {
             if (ok) {
-              setPlaylistPlaybackAtomic('playing', pState.playlistEntryUid, { expectedSession: pState.playlistSessionId });
+              setPlaylistPlaybackAtomic('playing', pState.playlistEntryUid, {
+                expectedSession: pState.playlistSessionId,
+                expectedUid: pState.playlistEntryUid
+              });
             } else {
-              resetPlaylistPlaybackState();
+              resetPlaylistPlaybackState(pState.playlistSessionId, pState.playlistEntryUid);
             }
           }
           return;
@@ -5271,6 +5346,7 @@
 
         const op = beginOperation('import', 'プロジェクトを検証・読み込み中...', true);
         let committed = false;
+        let persistenceAborted = false;
         const decodeFailedPads = [];
         const failedSaveNames = [];
         let failedDelCount = 0;
@@ -5336,7 +5412,8 @@
             if (
               persistedBlobIdsRef.current.has(i) ||
               (padsRef.current[i] && padsRef.current[i].blob) ||
-              unreadableMetaFallbackRef.current.has(i)
+              unreadableMetaFallbackRef.current.has(i) ||
+              padStorageQueueRef.current.has(i)
             ) {
               prevKnownBlobIds.add(i);
             }
@@ -5392,7 +5469,10 @@
           // Persist blobs strictly after commit (short-circuit on fatal IDB errors to avoid long hangs)
           let idbAborted = false;
           for (let i = 0; i < TOTAL_PADS; i++) {
-            if (!isCurrentOperation(op.id)) break;
+            if (!isCurrentOperation(op.id)) {
+              persistenceAborted = true;
+              break;
+            }
             const p = nextPads[i];
             if (p.blob) {
               if (idbAborted) {
@@ -5418,16 +5498,20 @@
               }
             }
           }
-          metaSaved = syncPadsMeta(nextPads);
+          // Ensure no pre-import queued IndexedDB task remains in flight before committing final metadata
+          if (!idbAborted && padStorageQueueRef.current.size > 0) {
+            await Promise.allSettled(Array.from(padStorageQueueRef.current.values()));
+          }
+          metaSaved = syncPadsMeta(padsRef.current);
 
-          if (failedSaveNames.length > 0 || failedDelCount > 0 || !metaSaved) {
+          if (failedSaveNames.length > 0 || failedDelCount > 0 || !metaSaved || persistenceAborted) {
             const failRes = firstPersistFailRes || createStorageResult({
               ok: false,
               kind: 'persist',
               severity: 'warning',
-              code: 'QUOTA',
-              retryable: false,
-              message: '設定情報の保存エラー'
+              code: persistenceAborted ? 'TIMEOUT' : 'QUOTA',
+              retryable: persistenceAborted,
+              message: persistenceAborted ? '保存処理が途中で中断されました' : '設定情報の保存エラー'
             });
             reportStorageIssue(failRes, 'プロジェクトの端末保存が不完全です');
           } else if (safeStorage.isAvailable()) {
@@ -5455,7 +5539,12 @@
 
         // Open a clear notice in AlertModal strictly AFTER the spinner closes
         if (committed) {
-          const hasWarnings = decodeFailedPads.length > 0 || failedSaveNames.length > 0 || failedDelCount > 0 || !metaSaved;
+          const hasWarnings =
+            decodeFailedPads.length > 0 ||
+            failedSaveNames.length > 0 ||
+            failedDelCount > 0 ||
+            !metaSaved ||
+            persistenceAborted;
           if (hasWarnings) {
             const sections = ['プロジェクトは画面に反映されましたが、以下の注意点があります。'];
             if (decodeFailedPads.length > 0) {
@@ -5463,10 +5552,12 @@
               const extra = decodeFailedPads.length > 5 ? `\n…ほか ${decodeFailedPads.length - 5} 件` : '';
               sections.push(`\n【デコード失敗: ${decodeFailedPads.length}件】\n${preview}${extra}`);
             }
-            if (failedSaveNames.length > 0 || failedDelCount > 0 || !metaSaved) {
-              const errMsg = firstPersistFailRes ? firstPersistFailRes.message : '保存エラー';
+            if (failedSaveNames.length > 0 || failedDelCount > 0 || !metaSaved || persistenceAborted) {
+              const errMsg = firstPersistFailRes
+                ? firstPersistFailRes.message
+                : (persistenceAborted ? '保存処理が途中で中断されました' : '保存エラー');
               sections.push(
-                `\n【端末保存が未完了】\n${failedSaveNames.length > 0 ? `・未保存の音源: ${failedSaveNames.length}件（パッドに「未保存」表示）\n` : ''}${failedDelCount > 0 ? `・旧データの削除失敗: ${failedDelCount}件\n` : ''}${!metaSaved ? '・設定情報（localStorage）の保存失敗\n' : ''}理由: ${errMsg}\n再読み込みすると消える可能性があるため、.tsp ファイルを保管するか、容量を空けて「再保存」をお試しください。`
+                `\n【端末保存が未完了】\n${persistenceAborted ? '・一部の保存処理が中断されました\n' : ''}${failedSaveNames.length > 0 ? `・未保存の音源: ${failedSaveNames.length}件（パッドに「未保存」表示）\n` : ''}${failedDelCount > 0 ? `・旧データの削除失敗: ${failedDelCount}件\n` : ''}${!metaSaved ? '・設定情報（localStorage）の保存失敗\n' : ''}理由: ${errMsg}\n再読み込みすると消える可能性があるため、.tsp ファイルを保管するか、容量を空けて「再保存」をお試しください。`
               );
             }
             setAlertInfo({
