@@ -262,17 +262,27 @@
     const IDLE_PLAYLIST_STATE = Object.freeze({ status: 'idle', activeUid: null, sessionId: null });
     const IDLE_OPERATION = Object.freeze({ id: 0, kind: 'idle', label: '', blocking: false });
     const PLAYLIST_ALLOWED_TRANSITIONS = Object.freeze({
-      idle: ['idle', 'switching', 'playing'],
+      idle: ['idle', 'switching'],
       switching: ['switching', 'playing', 'stopping', 'idle'],
       playing: ['playing', 'paused', 'switching', 'stopping', 'idle'],
       paused: ['paused', 'playing', 'switching', 'stopping', 'idle'],
-      stopping: ['stopping', 'switching', 'idle']
+      stopping: ['stopping', 'idle']
     });
+
+    const arePlaylistStatesEqual = (a, b) => (
+      a === b || (
+        !!a && !!b &&
+        a.status === b.status &&
+        a.activeUid === b.activeUid &&
+        a.sessionId === b.sessionId
+      )
+    );
 
     // Pure playlist state machine: enforces valid status edges and session/uid ownership in one place
     const reducePlaylistState = (cur, action) => {
       if (!action || typeof action.type !== 'string') return { ok: false, state: cur || IDLE_PLAYLIST_STATE };
       const curState = cur || IDLE_PLAYLIST_STATE;
+      const allowed = PLAYLIST_ALLOWED_TRANSITIONS[curState.status] || [];
 
       const matchesExpected = () => {
         if (action.expectedSession !== undefined && action.expectedSession !== null) {
@@ -284,21 +294,28 @@
         return true;
       };
 
+      const hasExactSession = () => (
+        Number.isInteger(action.expectedSession) &&
+        curState.sessionId === action.expectedSession
+      );
+
       switch (action.type) {
         case 'START_SESSION': {
+          // New sessions must strictly start from 'idle' after any prior/stopping session is explicitly closed
+          if (curState.status !== 'idle' || !allowed.includes('switching')) {
+            return { ok: false, state: curState };
+          }
           if (!action.activeUid || !Number.isInteger(action.sessionId) || action.sessionId <= 0) {
             return { ok: false, state: curState };
           }
-          const allowed = PLAYLIST_ALLOWED_TRANSITIONS[curState.status] || [];
-          if (!allowed.includes('switching')) return { ok: false, state: curState };
           return {
             ok: true,
             state: Object.freeze({ status: 'switching', activeUid: action.activeUid, sessionId: action.sessionId })
           };
         }
         case 'ADVANCE_SWITCH': {
-          if (!matchesExpected()) return { ok: false, state: curState };
-          if (curState.status !== 'playing' && curState.status !== 'switching') {
+          if (!hasExactSession() || !matchesExpected()) return { ok: false, state: curState };
+          if (!allowed.includes('switching') || (curState.status !== 'playing' && curState.status !== 'switching')) {
             return { ok: false, state: curState };
           }
           if (!action.activeUid) return { ok: false, state: curState };
@@ -308,8 +325,8 @@
           };
         }
         case 'MARK_PLAYING': {
-          if (!matchesExpected()) return { ok: false, state: curState };
-          if (!['switching', 'paused', 'playing'].includes(curState.status) || !curState.activeUid) {
+          if (!hasExactSession() || !matchesExpected()) return { ok: false, state: curState };
+          if (!allowed.includes('playing') || !curState.activeUid) {
             return { ok: false, state: curState };
           }
           if (curState.status === 'playing') return { ok: true, state: curState };
@@ -319,8 +336,8 @@
           };
         }
         case 'MARK_PAUSED': {
-          if (!matchesExpected()) return { ok: false, state: curState };
-          if (curState.status !== 'playing' || !curState.activeUid) {
+          if (!hasExactSession() || !matchesExpected()) return { ok: false, state: curState };
+          if (!allowed.includes('paused') || curState.status !== 'playing' || !curState.activeUid) {
             return { ok: false, state: curState };
           }
           return {
@@ -329,8 +346,8 @@
           };
         }
         case 'MARK_STOPPING': {
-          if (!matchesExpected()) return { ok: false, state: curState };
-          if (!['playing', 'switching'].includes(curState.status) || !curState.activeUid) {
+          if (!hasExactSession() || !matchesExpected()) return { ok: false, state: curState };
+          if (!allowed.includes('stopping') || !['playing', 'switching'].includes(curState.status) || !curState.activeUid) {
             return { ok: false, state: curState };
           }
           return {
@@ -3503,6 +3520,7 @@
       const playlistPlaybackRef = useRef(playlistPlayback);
       // Pure monotonic ID generator only; playlistPlaybackRef.current is the sole source of truth
       const playlistSessionSeqRef = useRef(0);
+      const lastStartedPlaylistSessionRef = useRef(0);
       const tokenCounterRef = useRef(1);
       const pendingFilePadRef = useRef(null);
       const fileInputRef = useRef(null);
@@ -3818,6 +3836,13 @@
 
       // Single dispatcher for playlistPlayback (sole source of truth for status / activeUid / sessionId)
       const dispatchPlaylist = useCallback((action) => {
+        if (
+          action &&
+          action.type === 'START_SESSION' &&
+          (!Number.isInteger(action.sessionId) || action.sessionId <= lastStartedPlaylistSessionRef.current)
+        ) {
+          return false;
+        }
         const prev = playlistPlaybackRef.current;
         const result = reducePlaylistState(prev, action);
         if (!result.ok) {
@@ -3826,7 +3851,10 @@
           }
           return false;
         }
-        if (result.state !== prev) {
+        if (action.type === 'START_SESSION') {
+          lastStartedPlaylistSessionRef.current = action.sessionId;
+        }
+        if (!arePlaylistStatesEqual(result.state, prev)) {
           playlistPlaybackRef.current = result.state;
           setPlaylistPlayback(result.state);
         }
@@ -4808,7 +4836,11 @@
               const skippedNames = [];
 
               for (let attempt = 0; attempt < list.length; attempt++) {
-                if (!isCurrentPlaylistSession(pSession)) {
+                const curLoopPb = playlistPlaybackRef.current;
+                if (
+                  !isCurrentPlaylistSession(pSession) ||
+                  (curLoopPb.status !== 'playing' && curLoopPb.status !== 'switching')
+                ) {
                   break;
                 }
                 const nextIdx = findNextPlayableIndex(list, padsRef.current, searchFromIdx, playlistLoopRef.current);
@@ -4938,13 +4970,15 @@
           return false;
         }
 
-        const session = isNewSession ? ++playlistSessionSeqRef.current : existingSession;
-        const switched = isNewSession
-          ? dispatchPlaylist({ type: 'START_SESSION', activeUid: entry.uid, sessionId: session })
-          : dispatchPlaylist({ type: 'ADVANCE_SWITCH', activeUid: entry.uid, expectedSession: session });
-        if (!switched) return false;
-
+        let session;
         if (isNewSession) {
+          // Phase A: Explicitly close any previous/stopping session before cutting old nodes
+          const prevPb = playlistPlaybackRef.current;
+          if (prevPb.status !== 'idle') {
+            const closed = resetPlaylistPlaybackState(prevPb.sessionId, prevPb.activeUid);
+            if (!closed) return false;
+          }
+
           // Stop ALL playlist-owned active/paused entries; only stop standalone pads when MODE === 'SWITCH'
           const stopStandaloneActive = playbackModeRef.current === 'SWITCH';
           const activeTargets = [];
@@ -4980,6 +5014,24 @@
               return changed ? next : prev;
             });
           }
+
+          // Phase B: Open a brand-new monotonic session strictly from 'idle'
+          if (playlistPlaybackRef.current.status !== 'idle') return false;
+          session = ++playlistSessionSeqRef.current;
+          const started = dispatchPlaylist({
+            type: 'START_SESSION',
+            activeUid: entry.uid,
+            sessionId: session
+          });
+          if (!started) return false;
+        } else {
+          session = existingSession;
+          const switched = dispatchPlaylist({
+            type: 'ADVANCE_SWITCH',
+            activeUid: entry.uid,
+            expectedSession: session
+          });
+          if (!switched) return false;
         }
 
         const ok = startPadPlayback(entry.padId, {
@@ -6464,6 +6516,9 @@
                   return;
                 }
                 loadAudioFileToPad(targetId, f);
+              } else if (f) {
+                e.target.value = '';
+                showToast('ページ切替やモード変更により読み込み先がクリアされました。もう一度パッドをタップしてください', 'info', 4500);
               } else {
                 e.target.value = '';
               }
