@@ -2571,6 +2571,7 @@
       activePlaylistUid,
       isPlaylistPlaying,
       isPlaylistPaused,
+      isPlaylistStopping,
       playlistLoop,
       playingPads,
       pausedPads,
@@ -2685,12 +2686,14 @@
                 <div className="flex items-center gap-1.5 min-w-0">
                   <span
                     className={`px-1.5 py-0.5 rounded text-[9px] font-extrabold tracking-wider shrink-0 ${
-                      isPlaylistPaused
+                      isPlaylistStopping
+                        ? 'bg-rose-500 text-white animate-pulse'
+                        : isPlaylistPaused
                         ? 'bg-amber-400 text-slate-950'
                         : 'bg-emerald-500 text-slate-950'
                     }`}
                   >
-                    {isPlaylistPaused ? 'PAUSED' : 'PLAYING'}
+                    {isPlaylistStopping ? 'STOPPING' : isPlaylistPaused ? 'PAUSED' : 'PLAYING'}
                   </span>
                   <span className="text-[10px] font-mono text-slate-400 shrink-0">
                     {playlistIndex + 1}/{playlistItems.length}
@@ -2707,7 +2710,7 @@
                 <div
                   style={{
                     width: `${Math.min(100, Math.max(0, liveTrackInfo.progress * 100))}%`,
-                    backgroundColor: isPlaylistPaused ? '#fbbf24' : activeTh.hex
+                    backgroundColor: isPlaylistStopping ? '#fb7185' : isPlaylistPaused ? '#fbbf24' : activeTh.hex
                   }}
                   className="h-full transition-[width] duration-75"
                 />
@@ -2741,8 +2744,9 @@
               ) : (
                 <button
                   type="button"
+                  disabled={isPlaylistStopping}
                   onClick={onPauseResume}
-                  className="flex items-center gap-1 px-3 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold text-xs transition"
+                  className="flex items-center gap-1 px-3 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-40 text-slate-950 font-bold text-xs transition"
                 >
                   {isPlaylistPaused ? <Icon.Play className="w-3.5 h-3.5" /> : <Icon.Pause className="w-3.5 h-3.5" />}
                   {isPlaylistPaused ? '再開' : '一時停止'}
@@ -2773,10 +2777,15 @@
                 type="button"
                 disabled={!isPlaylistPlaying}
                 onClick={onStop}
-                className="p-2 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-35 text-white transition"
-                title="プレイリスト再生のみ停止"
+                className={`flex items-center gap-1 p-2 rounded-xl disabled:opacity-35 text-white transition ${
+                  isPlaylistStopping
+                    ? 'bg-rose-500 hover:bg-rose-400 ring-2 ring-rose-300 animate-pulse px-2.5'
+                    : 'bg-rose-600 hover:bg-rose-500'
+                }`}
+                title={isPlaylistStopping ? 'フェード停止中 — もう一度押すと即カット' : 'プレイリスト再生のみ停止（STOPモードに従う）'}
               >
                 <Icon.Stop className="w-3.5 h-3.5" />
+                {isPlaylistStopping && <span className="text-[10px] font-extrabold tracking-wide leading-none">CUT</span>}
               </button>
             </div>
 
@@ -2860,7 +2869,7 @@
                       className="flex items-center gap-2 flex-1 min-w-0 cursor-pointer"
                     >
                       <span className="w-4 text-center font-mono text-[11px] font-bold text-slate-400 shrink-0">
-                        {isCurrent ? (isPlaylistPaused ? '❚❚' : '▶') : idx + 1}
+                        {isCurrent ? (isPlaylistStopping ? '■' : isPlaylistPaused ? '❚❚' : '▶') : idx + 1}
                       </span>
                       <div className="min-w-0">
                         <div className="text-xs font-bold text-white truncate">
@@ -2919,6 +2928,7 @@
       playlistIndex,
       isPlaylistPlaying,
       isPlaylistPaused,
+      isPlaylistStopping,
       playingPads,
       pausedPads,
       audioCtx,
@@ -2985,7 +2995,7 @@
             <div
               style={{
                 width: `${Math.min(100, Math.max(0, liveTrackInfo.progress * 100))}%`,
-                backgroundColor: isPlaylistPaused ? '#fbbf24' : activeTh.hex
+                backgroundColor: isPlaylistStopping ? '#fb7185' : isPlaylistPaused ? '#fbbf24' : activeTh.hex
               }}
               className="h-full transition-[width] duration-75"
             />
@@ -2999,10 +3009,14 @@
           >
             <span
               className={`px-1.5 py-0.5 rounded text-[9px] font-extrabold tracking-wider shrink-0 ${
-                isPlaylistPaused ? 'bg-amber-400 text-slate-950' : 'bg-emerald-500 text-slate-950'
+                isPlaylistStopping
+                  ? 'bg-rose-500 text-white animate-pulse'
+                  : isPlaylistPaused
+                  ? 'bg-amber-400 text-slate-950'
+                  : 'bg-emerald-500 text-slate-950'
               }`}
             >
-              {isPlaylistPaused ? 'PAUSED' : 'PLAYLIST'}
+              {isPlaylistStopping ? 'STOPPING' : isPlaylistPaused ? 'PAUSED' : 'PLAYLIST'}
             </span>
             <span className="text-[11px] font-mono text-slate-400 shrink-0">
               {playlistIndex + 1}/{playlistItems.length}
@@ -3024,6 +3038,45 @@
               title="前の曲"
             >
               <Icon.SkipBack className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={onRestart}
+              className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300"
+              title="先頭から再生"
+            >
+              <Icon.Restart className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              disabled={isPlaylistStopping}
+              onClick={onPauseResume}
+              className="p-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-35 text-slate-950"
+              title={isPlaylistPaused ? '再開' : '一時停止'}
+            >
+              {isPlaylistPaused ? <Icon.Play className="w-3.5 h-3.5" /> : <Icon.Pause className="w-3.5 h-3.5" />}
+            </button>
+            <button
+              type="button"
+              disabled={!canNext}
+              onClick={onNext}
+              className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-35 text-white"
+              title="次の曲"
+            >
+              <Icon.SkipForward className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={onStop}
+              className={`flex items-center gap-1 p-1.5 rounded-lg text-white transition ${
+                isPlaylistStopping
+                  ? 'bg-rose-500 hover:bg-rose-400 ring-2 ring-rose-300 animate-pulse px-2'
+                  : 'bg-rose-600 hover:bg-rose-500'
+              }`}
+              title={isPlaylistStopping ? 'フェード停止中 — もう一度押すと即カット' : 'プレイリスト停止（STOPモードに従う）'}
+            >
+              <Icon.Stop className="w-3.5 h-3.5" />
+              {isPlaylistStopping && <span className="text-[9px] font-extrabold tracking-wide leading-none">CUT</span>}
             </button>
             <button
               type="button"
@@ -3118,7 +3171,7 @@
 
             <section className="space-y-1.5">
               <h3 className="text-sm font-bold text-violet-300">4. プレイリスト連続再生</h3>
-              <p>上部メニューの <b>Playlist</b> から開いたままでも、左側の PAD 画面やフェーダーをそのまま操作できます。再生中の停止ボタンはプレイリスト曲のみを止め、単独で鳴らしている SE 等は止まりません。</p>
+              <p>上部メニューの <b>Playlist</b> から開いたままでも、左側の PAD 画面やフェーダーをそのまま操作できます。再生中の停止ボタンはプレイリスト曲のみを STOP モード（CUT / FADE OUT）に従って停止し、フェードアウト中にもう一度押すと即座にカット停止します（単独で鳴らしている SE 等は止まりません）。</p>
             </section>
 
             <section className="space-y-1.5">
@@ -3635,7 +3688,7 @@
       }, [playlistItems, activePlaylistUid]);
       const isPlaylistPlaying = playlistPlayback.status !== 'idle' && playlistIndex !== -1;
       const isPlaylistPaused = isPlaylistPlaying && playlistPlayback.status === 'paused';
-
+      const isPlaylistStopping = isPlaylistPlaying && playlistPlayback.status === 'stopping';
       // Keep currentPageRef strictly in sync for keyboard triggers
       const selectPage = useCallback((pageIdx) => {
         const safeIdx = Math.max(0, Math.min(PAGES_COUNT - 1, pageIdx));
@@ -4104,7 +4157,13 @@
         }
 
         if (resetPlaylistIfOwned && (matchesActivePlaylist || matchesPausedPlaylist)) {
-          resetPlaylistPlaybackState(curPb.sessionId, curPb.activeUid);
+          const hasOtherOwnedActive = Object.keys(activeAudioNodes.current).some((k) => {
+            const n = activeAudioNodes.current[k];
+            return n && isActivePlaylistOwner(n, curPb);
+          });
+          if (!hasOtherOwnedActive) {
+            resetPlaylistPlaybackState(curPb.sessionId, curPb.activeUid);
+          }
         }
       }, [releaseAudioNode, updatePlayingPads, updatePausedPads, resetPlaylistPlaybackState]);
 
@@ -4124,7 +4183,12 @@
       }, [releaseAudioNode]);
 
       const stopPad = useCallback((padId, mode = stopTransitionRef.current.mode, fadeSec = stopTransitionRef.current.duration, options = {}) => {
-        const { immediate = false, clearPaused = true, expectedToken = null } = options;
+        const {
+          immediate = false,
+          clearPaused = true,
+          expectedToken = null,
+          keepPlaylistStopping = true
+        } = options;
         const ctx = audioCtxRef.current;
         const node = activeAudioNodes.current[padId];
 
@@ -4174,8 +4238,16 @@
           return;
         }
 
-        if (isActivePlaylistOwner(node, playlistPlaybackRef.current)) {
-          resetPlaylistPlaybackState(node.playlistSessionId, node.playlistEntryUid);
+        const curPb = playlistPlaybackRef.current;
+        if (isActivePlaylistOwner(node, curPb)) {
+          if (keepPlaylistStopping) {
+            setPlaylistPlaybackAtomic('stopping', node.playlistEntryUid, {
+              expectedSession: node.playlistSessionId,
+              expectedUid: node.playlistEntryUid
+            });
+          } else {
+            resetPlaylistPlaybackState(node.playlistSessionId, node.playlistEntryUid);
+          }
         }
 
         if (node.fallbackTimer) {
@@ -4190,36 +4262,33 @@
           disableEnded: false
         });
         if (!scheduledOk) {
-          cleanupPadNode(padId, targetToken, { clearPaused, resetPlaylistIfOwned: false });
+          cleanupPadNode(padId, targetToken, { clearPaused, resetPlaylistIfOwned: true });
           return;
         }
 
         node.fallbackTimer = setTimeout(() => {
-          cleanupPadNode(padId, targetToken, { clearPaused, resetPlaylistIfOwned: false });
+          cleanupPadNode(padId, targetToken, { clearPaused, resetPlaylistIfOwned: true });
         }, Math.ceil((effectiveFade + 0.25) * 1000));
-      }, [cleanupPadNode, releaseAudioNode, updatePausedPads, resetPlaylistPlaybackState]);
+      }, [cleanupPadNode, releaseAudioNode, updatePausedPads, setPlaylistPlaybackAtomic, resetPlaylistPlaybackState]);
 
-      // Stop ONLY playlist-owned active/paused entries without interrupting standalone pads
+      // Stop ONLY playlist-owned active/paused entries without interrupting standalone pads.
+      // Honors STOP mode (CUT / FADE); pressing again during fade-out cuts immediately.
       const stopPlaylistOnly = useCallback((mode = 'CUT', fadeSec = 0) => {
         const curPb = playlistPlaybackRef.current;
         const curSession = curPb.sessionId;
         const curActiveUid = curPb.activeUid;
         const effectiveFade = getEffectiveFadeDuration(mode, fadeSec);
-        const forceImmediate = effectiveFade <= 0;
-
-        if (curPb.status !== 'idle' && curSession !== null) {
-          setPlaylistPlaybackAtomic('stopping', curActiveUid, {
-            expectedSession: curSession,
-            expectedUid: curActiveUid
-          });
-        }
 
         const targetActiveNodes = [];
         Object.keys(activeAudioNodes.current).forEach((k) => {
           const id = parseInt(k, 10);
           const node = activeAudioNodes.current[id];
           if (node && isPlaylistOwnedNode(node)) {
-            targetActiveNodes.push({ id, token: node.token });
+            targetActiveNodes.push({
+              id,
+              token: node.token,
+              alreadyStopping: !!(node.isStopping || node.phase === 'fading' || node.phase === 'released')
+            });
           }
         });
 
@@ -4232,11 +4301,32 @@
           }
         });
 
-        resetPlaylistPlaybackState();
+        const hasAlreadyStoppingNode = targetActiveNodes.some((t) => t.alreadyStopping);
+        const forceImmediate =
+          effectiveFade <= 0 ||
+          curPb.status === 'stopping' ||
+          hasAlreadyStoppingNode ||
+          targetActiveNodes.length === 0;
 
-        targetActiveNodes.forEach(({ id, token }) => {
-          stopPad(id, mode, effectiveFade, { immediate: forceImmediate, clearPaused: true, expectedToken: token });
-        });
+        if (forceImmediate) {
+          if (curPb.status !== 'idle' && curSession !== null) {
+            setPlaylistPlaybackAtomic('stopping', curActiveUid, {
+              expectedSession: curSession,
+              expectedUid: curActiveUid
+            });
+          }
+          resetPlaylistPlaybackState();
+        } else {
+          const enteredStopping = curPb.status !== 'idle' && curSession !== null
+            ? setPlaylistPlaybackAtomic('stopping', curActiveUid, {
+                expectedSession: curSession,
+                expectedUid: curActiveUid
+              })
+            : false;
+          if (!enteredStopping) {
+            resetPlaylistPlaybackState();
+          }
+        }
 
         if (targetPausedEntries.length > 0) {
           updatePausedPads((prev) => {
@@ -4250,6 +4340,29 @@
             });
             return changed ? next : prev;
           });
+        }
+
+        targetActiveNodes.forEach(({ id, token }) => {
+          stopPad(id, mode, effectiveFade, {
+            immediate: forceImmediate,
+            clearPaused: true,
+            expectedToken: token,
+            keepPlaylistStopping: !forceImmediate
+          });
+        });
+
+        // Guard against staying stuck in 'stopping' if fade scheduling failed synchronously
+        if (!forceImmediate) {
+          const pbNow = playlistPlaybackRef.current;
+          if (pbNow.status === 'stopping') {
+            const stillHasOwnedActive = Object.keys(activeAudioNodes.current).some((k) => {
+              const n = activeAudioNodes.current[k];
+              return n && isActivePlaylistOwner(n, pbNow);
+            });
+            if (!stillHasOwnedActive) {
+              resetPlaylistPlaybackState(pbNow.sessionId, pbNow.activeUid);
+            }
+          }
         }
       }, [setPlaylistPlaybackAtomic, resetPlaylistPlaybackState, stopPad, updatePausedPads]);
 
@@ -4559,10 +4672,10 @@
 
             const wasStopping = current.isStopping;
             const wasPausing = current.isPausing;
-            const pSession = current.playlistSessionId;
-            const pUid = current.playlistEntryUid;
-
-            cleanupPadNode(padId, token, { clearPaused: !wasPausing });
+            cleanupPadNode(padId, token, {
+              clearPaused: !wasPausing,
+              resetPlaylistIfOwned: wasStopping
+            });
 
             const curPbAfter = playlistPlaybackRef.current;
             if (
@@ -4841,7 +4954,7 @@
       const togglePlaylistPauseResume = useCallback(() => {
         const pb = playlistPlaybackRef.current;
         const list = playlistItemsRef.current;
-        if (pb.status === 'idle' || !pb.activeUid) return;
+        if (pb.status === 'idle' || pb.status === 'stopping' || pb.status === 'switching' || !pb.activeUid) return;
         const entry = list.find((item) => item.uid === pb.activeUid);
         if (!entry) {
           resetPlaylistPlaybackState(pb.sessionId, pb.activeUid);
@@ -5709,7 +5822,8 @@
                   {/* ALL STOP */}
                   <button
                     type="button"
-                    onClick={() => stopAllPads(stopTransition.mode, stopTransition.duration)}
+                    onClick={() => stopAllPads('CUT', 0)}
+                    title="すべての再生・一時停止を即座にカット停止（Esc）"
                     className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl font-extrabold text-xs border transition shrink-0 ${
                       activePlayingCount > 0
                         ? 'bg-rose-600 hover:bg-rose-500 border-rose-400 text-white shadow-[0_0_14px_rgba(244,63,94,0.55)]'
@@ -5755,7 +5869,9 @@
                     onClick={() => setShowPlaylistModal((v) => !v)}
                     className={`flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-bold border transition shrink-0 ${
                       isPlaylistPlaying
-                        ? (isPlaylistPaused
+                        ? (isPlaylistStopping
+                            ? 'bg-rose-500/25 border-rose-400 text-rose-200 animate-pulse'
+                            : isPlaylistPaused
                             ? 'bg-amber-500/20 border-amber-400 text-amber-300'
                             : 'bg-emerald-500/20 border-emerald-400 text-emerald-300')
                         : showPlaylistModal
@@ -6146,6 +6262,7 @@
                   playlistIndex={playlistIndex}
                   isPlaylistPlaying={isPlaylistPlaying}
                   isPlaylistPaused={isPlaylistPaused}
+                  isPlaylistStopping={isPlaylistStopping}
                   playingPads={playingPads}
                   pausedPads={pausedPads}
                   audioCtx={audioCtx}
@@ -6155,7 +6272,7 @@
                   onNext={skipPlaylistNext}
                   onRestart={restartCurrentPlaylistTrack}
                   onPauseResume={togglePlaylistPauseResume}
-                  onStop={() => stopPlaylistOnly('CUT', 0)}
+                  onStop={() => stopPlaylistOnly(stopTransitionRef.current.mode, stopTransitionRef.current.duration)}
                   onOpenPanel={() => setShowPlaylistModal(true)}
                   onJumpToPage={(pageIdx) => {
                     selectPage(pageIdx);
@@ -6175,6 +6292,7 @@
                 activePlaylistUid={activePlaylistUid}
                 isPlaylistPlaying={isPlaylistPlaying}
                 isPlaylistPaused={isPlaylistPaused}
+                isPlaylistStopping={isPlaylistStopping}
                 playlistLoop={playlistLoop}
                 playingPads={playingPads}
                 pausedPads={pausedPads}
@@ -6190,7 +6308,7 @@
                 onNext={skipPlaylistNext}
                 onRestart={restartCurrentPlaylistTrack}
                 onPauseResume={togglePlaylistPauseResume}
-                onStop={() => stopPlaylistOnly('CUT', 0)}
+                onStop={() => stopPlaylistOnly(stopTransitionRef.current.mode, stopTransitionRef.current.duration)}
                 onJumpToPage={(pageIdx) => {
                   selectPage(pageIdx);
                   setEditingPageIdx(null);
