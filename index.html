@@ -169,6 +169,7 @@
     };
 
     // Stable unique entry IDs for playlist rows (safe even with duplicate padIds)
+    const IDLE_PLAYLIST_STATE = { status: 'idle', activeUid: null };
     let playlistUidSeq = 1;
     const createPlaylistEntry = (padId) => ({
       uid: `pl_${Date.now()}_${playlistUidSeq++}`,
@@ -584,19 +585,27 @@
 
     // =========================================================================
     // Custom Confirm Modal (Replaces window.confirm / window.alert)
+    // Closes cleanly with setConfirmInfo(null) BEFORE running onConfirm so
+    // chained confirms never collide or get overwritten.
     // =========================================================================
     const ConfirmModal = ({ info, onClose }) => {
-      const runningRef = useRef(false);
+      const handledInfoRef = useRef(null);
 
       useEffect(() => {
-        runningRef.current = false;
+        if (!info) handledInfoRef.current = null;
       }, [info]);
 
       if (!info) return null;
+
+      const handleCancel = () => {
+        handledInfoRef.current = null;
+        onClose();
+      };
+
       return (
         <div
           className="fixed inset-0 z-[90] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
-          onClick={() => onClose(info)}
+          onClick={handleCancel}
         >
           <div
             className="w-full max-w-sm bg-slate-900 border border-slate-700/90 rounded-2xl p-5 shadow-2xl space-y-4"
@@ -607,7 +616,7 @@
             <div className="flex items-center justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => onClose(info)}
+                onClick={handleCancel}
                 className="px-4 py-2 rounded-xl text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-300 transition"
               >
                 キャンセル
@@ -615,14 +624,17 @@
               <button
                 type="button"
                 onClick={() => {
-                  if (runningRef.current) return;
-                  runningRef.current = true;
+                  if (handledInfoRef.current === info) return;
+                  handledInfoRef.current = info;
                   const targetInfo = info;
                   const fn = targetInfo.onConfirm;
-                  try {
-                    if (fn) fn(targetInfo);
-                  } finally {
-                    onClose(targetInfo);
+                  onClose();
+                  if (fn) {
+                    try {
+                      fn(targetInfo);
+                    } catch (err) {
+                      console.error('[T-PAD] Confirm action error:', err);
+                    }
                   }
                 }}
                 className={`px-4 py-2 rounded-xl text-xs font-bold transition ${
@@ -2663,14 +2675,12 @@
       // Page Tab Name & Color Popover State
       const [editingPageIdx, setEditingPageIdx] = useState(null);
 
-      // Playlist States (each row holds a unique uid internally for exact tracking)
+      // Playlist States (atomic playback state prevents transient uid/playing/index drift)
       const [playlistItems, setPlaylistItems] = useState(() =>
         toPlaylistEntries(safeLocalGet('tpad_playlist_v2', []))
       );
       const [playlistLoop, setPlaylistLoop] = useState(() => safeLocalGet('tpad_playlistLoop_v2', false));
-      const [activePlaylistUid, setActivePlaylistUid] = useState(null);
-      const [isPlaylistPlaying, setIsPlaylistPlaying] = useState(false);
-      const [isPlaylistPaused, setIsPlaylistPaused] = useState(false);
+      const [playlistPlayback, setPlaylistPlayback] = useState(IDLE_PLAYLIST_STATE);
       const [showPlaylistModal, setShowPlaylistModal] = useState(false);
 
       // Modals, Clock, Toasts, Processing
@@ -2693,8 +2703,7 @@
       const stopTransitionRef = useRef(stopTransition);
       const playlistItemsRef = useRef(playlistItems);
       const playlistLoopRef = useRef(playlistLoop);
-      const activePlaylistUidRef = useRef(activePlaylistUid);
-      const isPlaylistPlayingRef = useRef(isPlaylistPlaying);
+      const playlistPlaybackRef = useRef(playlistPlayback);
       const playlistSessionRef = useRef(0);
       const tokenCounterRef = useRef(1);
       const pendingFilePadRef = useRef(null);
@@ -2714,8 +2723,7 @@
       useEffect(() => { stopTransitionRef.current = stopTransition; }, [stopTransition]);
       useEffect(() => { playlistItemsRef.current = playlistItems; }, [playlistItems]);
       useEffect(() => { playlistLoopRef.current = playlistLoop; }, [playlistLoop]);
-      useEffect(() => { activePlaylistUidRef.current = activePlaylistUid; }, [activePlaylistUid]);
-      useEffect(() => { isPlaylistPlayingRef.current = isPlaylistPlaying; }, [isPlaylistPlaying]);
+      useEffect(() => { playlistPlaybackRef.current = playlistPlayback; }, [playlistPlayback]);
 
       // Atomic transition updaters (sync ref immediately to prevent rapid-trigger race conditions)
       const updateStartTransition = useCallback((nextMode, nextDuration) => {
@@ -2730,28 +2738,35 @@
         setStopTransition(next);
       }, []);
 
-      // Safe ConfirmModal closer: never dismisses a newly chained modal
-      const closeConfirm = useCallback((targetInfo = null) => {
-        setConfirmInfo((prev) => {
-          if (!targetInfo) return null;
-          return prev === targetInfo ? null : prev;
-        });
+      // Always simply clear confirmInfo (ConfirmModal calls onClose before running onConfirm)
+      const closeConfirm = useCallback(() => {
+        setConfirmInfo(null);
+      }, []);
+
+      // Atomic playlist playback state updater (eliminates impossible intermediate states)
+      const setPlaylistPlaybackAtomic = useCallback((status, activeUid = null) => {
+        const next = (status === 'idle' || !activeUid)
+          ? IDLE_PLAYLIST_STATE
+          : { status: status === 'paused' ? 'paused' : 'playing', activeUid };
+        playlistPlaybackRef.current = next;
+        setPlaylistPlayback(next);
       }, []);
 
       // Synchronous playlist state reset
       const resetPlaylistPlaybackState = useCallback(() => {
         playlistSessionRef.current += 1;
-        activePlaylistUidRef.current = null;
-        isPlaylistPlayingRef.current = false;
-        setActivePlaylistUid(null);
-        setIsPlaylistPlaying(false);
-        setIsPlaylistPaused(false);
-      }, []);
+        setPlaylistPlaybackAtomic('idle', null);
+      }, [setPlaylistPlaybackAtomic]);
 
-      const playlistIndex = useMemo(
-        () => (activePlaylistUid ? playlistItems.findIndex((item) => item.uid === activePlaylistUid) : -1),
-        [playlistItems, activePlaylistUid]
-      );
+      // Derived playlist UI states are guaranteed mutually consistent on every render
+      const playlistIndex = useMemo(() => {
+        if (playlistPlayback.status === 'idle' || !playlistPlayback.activeUid) return -1;
+        return playlistItems.findIndex((item) => item.uid === playlistPlayback.activeUid);
+      }, [playlistItems, playlistPlayback]);
+
+      const activePlaylistUid = playlistIndex !== -1 ? playlistPlayback.activeUid : null;
+      const isPlaylistPlaying = playlistIndex !== -1 && playlistPlayback.status !== 'idle';
+      const isPlaylistPaused = isPlaylistPlaying && playlistPlayback.status === 'paused';
 
       const showToast = useCallback((text, type = 'info') => {
         if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
@@ -2983,7 +2998,7 @@
           });
         }
 
-        if (resetPlaylistIfOwned && ownedActivePlaylist && isPlaylistPlayingRef.current) {
+        if (resetPlaylistIfOwned && ownedActivePlaylist && playlistPlaybackRef.current.status !== 'idle') {
           resetPlaylistPlaybackState();
         }
       }, [resetPlaylistPlaybackState]);
@@ -3021,7 +3036,7 @@
             pausedEntry &&
             pausedEntry.playlistSessionId !== null &&
             pausedEntry.playlistSessionId === playlistSessionRef.current &&
-            isPlaylistPlayingRef.current
+            playlistPlaybackRef.current.status !== 'idle'
           ) {
             resetPlaylistPlaybackState();
           }
@@ -3046,7 +3061,7 @@
         if (
           node.playlistSessionId !== null &&
           node.playlistSessionId === playlistSessionRef.current &&
-          isPlaylistPlayingRef.current
+          playlistPlaybackRef.current.status !== 'idle'
         ) {
           resetPlaylistPlaybackState();
         }
@@ -3163,10 +3178,15 @@
           }
         }));
 
-        if (fromPlaylist) {
-          setIsPlaylistPaused(true);
+        if (
+          fromPlaylist &&
+          playlistEntryUid &&
+          playlistPlaybackRef.current.status !== 'idle' &&
+          playlistPlaybackRef.current.activeUid === playlistEntryUid
+        ) {
+          setPlaylistPlaybackAtomic('paused', playlistEntryUid);
         }
-      }, []);
+      }, [setPlaylistPlaybackAtomic]);
 
       const stopPausedPad = useCallback((padId) => {
         const pInfo = pausedPadsRef.current[padId];
@@ -3180,7 +3200,7 @@
           pInfo &&
           pInfo.playlistSessionId !== null &&
           pInfo.playlistSessionId === playlistSessionRef.current &&
-          isPlaylistPlayingRef.current
+          playlistPlaybackRef.current.status !== 'idle'
         ) {
           resetPlaylistPlaybackState();
         }
@@ -3483,17 +3503,15 @@
           const entry = list[targetIdx];
           const candidatePad = entry ? padsRef.current[entry.padId] : null;
           if (candidatePad && candidatePad.buffer) {
-            activePlaylistUidRef.current = entry.uid;
-            isPlaylistPlayingRef.current = true;
-            setActivePlaylistUid(entry.uid);
-            setIsPlaylistPlaying(true);
-            setIsPlaylistPaused(false);
             const started = startPadPlayback(entry.padId, {
               playlistSessionId: session,
               playlistEntryUid: entry.uid,
               ignoreMode: true
             });
-            if (started) return;
+            if (started) {
+              setPlaylistPlaybackAtomic('playing', entry.uid);
+              return;
+            }
           }
           targetIdx++;
           if (targetIdx >= list.length) {
@@ -3505,7 +3523,7 @@
 
         resetPlaylistPlaybackState();
         showToast('再生可能な音源がプレイリスト内にありません', 'error');
-      }, [stopPad, startPadPlayback, resetPlaylistPlaybackState, showToast]);
+      }, [stopPad, startPadPlayback, setPlaylistPlaybackAtomic, resetPlaylistPlaybackState, showToast]);
 
       useEffect(() => {
         playPlaylistAtRef.current = playPlaylistAt;
@@ -3513,12 +3531,13 @@
 
       // Synchronous playlist mutator: tracks active row by uid (safe under rapid reordering/duplicates)
       const commitPlaylistItems = useCallback((nextItems) => {
-        const prevUid = activePlaylistUidRef.current;
+        const prevPb = playlistPlaybackRef.current;
+        const prevUid = prevPb.activeUid;
         const prevList = playlistItemsRef.current;
         playlistItemsRef.current = nextItems;
         setPlaylistItems(nextItems);
 
-        if (isPlaylistPlayingRef.current && prevUid) {
+        if (prevPb.status !== 'idle' && prevUid) {
           const stillExists = nextItems.some((item) => item.uid === prevUid);
           if (!stillExists) {
             const removedEntry = prevList.find((item) => item.uid === prevUid);
@@ -3531,30 +3550,44 @@
       }, [cleanupPadNode, resetPlaylistPlaybackState]);
 
       const togglePlaylistPauseResume = useCallback(() => {
-        if (!isPlaylistPlayingRef.current) return;
-        const activeUid = activePlaylistUidRef.current;
-        const activeEntry = activeUid
-          ? playlistItemsRef.current.find((item) => item.uid === activeUid)
-          : null;
+        const pb = playlistPlaybackRef.current;
+        if (pb.status === 'idle' || !pb.activeUid) {
+          resetPlaylistPlaybackState();
+          return;
+        }
+        const activeEntry = playlistItemsRef.current.find((item) => item.uid === pb.activeUid);
         if (!activeEntry) {
           resetPlaylistPlaybackState();
           return;
         }
         const curPadId = activeEntry.padId;
-        if (isPlaylistPaused) {
+        if (pb.status === 'paused') {
           const pState = pausedPadsRef.current[curPadId];
-          setIsPlaylistPaused(false);
-          startPadPlayback(curPadId, {
+          const targetPad = padsRef.current[curPadId];
+          if (!targetPad || !targetPad.buffer) {
+            resetPlaylistPlaybackState();
+            return;
+          }
+          const started = startPadPlayback(curPadId, {
             customOffsetSec: pState ? pState.offsetSec : null,
             isResume: true,
             playlistSessionId: playlistSessionRef.current,
             playlistEntryUid: activeEntry.uid,
             ignoreMode: true
           });
+          if (started) {
+            setPlaylistPlaybackAtomic('playing', activeEntry.uid);
+          } else {
+            resetPlaylistPlaybackState();
+          }
         } else {
+          if (!activeAudioNodes.current[curPadId]) {
+            resetPlaylistPlaybackState();
+            return;
+          }
           pausePad(curPadId);
         }
-      }, [isPlaylistPaused, startPadPlayback, pausePad, resetPlaylistPlaybackState]);
+      }, [startPadPlayback, pausePad, setPlaylistPlaybackAtomic, resetPlaylistPlaybackState]);
 
       // =======================================================================
       // Pad File Upload, Rename, Volume, Swap, Delete
@@ -3701,24 +3734,31 @@
 
         const pState = pausedPadsRef.current[padId];
         if (pState) {
+          const pb = playlistPlaybackRef.current;
           const belongsToActivePlaylist =
             pState.playlistSessionId !== null &&
             pState.playlistSessionId === playlistSessionRef.current &&
-            isPlaylistPlayingRef.current;
-          if (belongsToActivePlaylist) {
-            setIsPlaylistPaused(false);
-          }
-          startPadPlayback(padId, {
+            pb.status !== 'idle' &&
+            pb.activeUid === pState.playlistEntryUid &&
+            playlistItemsRef.current.some((item) => item.uid === pState.playlistEntryUid);
+          const started = startPadPlayback(padId, {
             customOffsetSec: pState.offsetSec,
             isResume: true,
             playlistSessionId: belongsToActivePlaylist ? pState.playlistSessionId : null,
             playlistEntryUid: belongsToActivePlaylist ? pState.playlistEntryUid : null
           });
+          if (belongsToActivePlaylist) {
+            if (started) {
+              setPlaylistPlaybackAtomic('playing', pState.playlistEntryUid);
+            } else {
+              resetPlaylistPlaybackState();
+            }
+          }
           return;
         }
 
         startPadPlayback(padId);
-      }, [editMode, handleEditModePadTap, stopPad, startPadPlayback, resetPlaylistPlaybackState]);
+      }, [editMode, handleEditModePadTap, stopPad, startPadPlayback, setPlaylistPlaybackAtomic, resetPlaylistPlaybackState]);
 
       // =======================================================================
       // Clock & Scheduled Timer Auto-Trigger + Keyboard Shortcuts
