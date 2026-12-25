@@ -302,6 +302,54 @@
       return result;
     };
 
+    // Pure, unambiguous playlist navigation helpers
+    const isPlayableEntry = (entry, padsList) => (
+      !!(entry && padsList[entry.padId] && padsList[entry.padId].buffer)
+    );
+
+    const findFirstPlayableIndex = (list, padsList, startIdx = 0) => {
+      if (!Array.isArray(list) || list.length === 0) return -1;
+      const begin = Math.max(0, Math.min(list.length - 1, startIdx));
+      for (let i = begin; i < list.length; i++) {
+        if (isPlayableEntry(list[i], padsList)) return i;
+      }
+      return -1;
+    };
+
+    const findNextPlayableIndex = (list, padsList, curIdx, loop) => {
+      if (!Array.isArray(list) || list.length === 0) return -1;
+      if (curIdx < 0) return findFirstPlayableIndex(list, padsList, 0);
+      for (let i = curIdx + 1; i < list.length; i++) {
+        if (isPlayableEntry(list[i], padsList)) return i;
+      }
+      if (!loop) return -1;
+      for (let i = 0; i <= curIdx && i < list.length; i++) {
+        if (isPlayableEntry(list[i], padsList)) return i;
+      }
+      return -1;
+    };
+
+    const findPrevPlayableIndex = (list, padsList, curIdx, loop) => {
+      if (!Array.isArray(list) || list.length === 0) return -1;
+      for (let i = curIdx - 1; i >= 0; i--) {
+        if (isPlayableEntry(list[i], padsList)) return i;
+      }
+      if (!loop) return -1;
+      for (let i = list.length - 1; i > curIdx; i--) {
+        if (isPlayableEntry(list[i], padsList)) return i;
+      }
+      return -1;
+    };
+
+    // Strict ownership predicates for playlist vs standalone playback
+    const isPlaylistOwnedNode = (node) => (
+      !!(node && (node.playlistSessionId !== null || node.playlistEntryUid !== null))
+    );
+
+    const isPlaylistOwnedPaused = (pEntry) => (
+      !!(pEntry && (pEntry.fromPlaylist || pEntry.playlistSessionId !== null || pEntry.playlistEntryUid !== null))
+    );
+
     // Enforce strict CUT/FADE mode and duration bounds (0..15s, 0.1s precision)
     const normalizeTransitionConfig = (mode, duration, fallbackDuration = 0.5) => {
       const parsed = typeof duration === 'number' ? duration : parseFloat(duration);
@@ -347,7 +395,7 @@
     const generateInitialPads = () => Array.from({ length: TOTAL_PADS }, (_, i) => generateEmptyPad(i));
 
     // =========================================================================
-    // Safe Storage Wrapper (IndexedDB with Timeout + Explicit Persistence Status)
+    // Safe Storage Wrapper (IndexedDB with Timeout + Explicit Error Labels)
     // =========================================================================
     const memoryStore = new Map();
     const withTimeout = (promise, ms = 3500) =>
@@ -356,7 +404,26 @@
         new Promise((_, reject) => setTimeout(() => reject(new Error('IDB timeout')), ms))
       ]);
 
+    const formatStorageError = (err) => {
+      if (!err) return '端末ストレージエラー';
+      const name = err.name || '';
+      const msg = err.message || String(err);
+      if (name === 'QuotaExceededError' || /quota/i.test(msg)) {
+        return '端末の保存容量が不足しています';
+      }
+      if (msg === 'IDB timeout') {
+        return '端末ストレージの応答がタイムアウトしました';
+      }
+      if (name === 'SecurityError' || /unavailable|denied/i.test(msg)) {
+        return 'ブラウザ設定により端末保存を利用できません';
+      }
+      return msg;
+    };
+
     const safeStorage = {
+      isAvailable() {
+        return !!(window.idbKeyval && typeof window.indexedDB !== 'undefined');
+      },
       async getWithStatus(key) {
         let idbError = null;
         if (window.idbKeyval) {
@@ -395,7 +462,7 @@
           console.warn('[T-PAD] IndexedDB set failed:', key, e);
           return {
             persisted: false,
-            reason: e && e.message ? e.message : '端末ストレージ保存エラー'
+            reason: formatStorageError(e)
           };
         }
       },
@@ -411,7 +478,7 @@
           console.warn('[T-PAD] IndexedDB del failed:', key, e);
           return {
             persisted: false,
-            reason: e && e.message ? e.message : '端末ストレージ削除エラー'
+            reason: formatStorageError(e)
           };
         }
       }
@@ -429,7 +496,11 @@
     const safeLocalSet = (key, val) => {
       try {
         window.localStorage.setItem(key, JSON.stringify(val));
-      } catch (e) {}
+        return true;
+      } catch (e) {
+        console.warn('[T-PAD] localStorage set failed:', key, e);
+        return false;
+      }
     };
 
     // Safari / older WebKit safe audio decoder (supports Promise and callback APIs)
@@ -700,7 +771,7 @@
     };
 
     // =========================================================================
-    // Custom Confirm Modal (Close-first, re-entry safe, supports chained modals)
+    // Custom Confirm Modal (Separates Notice-Only Close vs Action Execution)
     // =========================================================================
     const ConfirmModal = ({ info, onClose }) => {
       const handledInfoRef = useRef(null);
@@ -718,6 +789,8 @@
       }, [info, onClose]);
 
       if (!info) return null;
+
+      const hasAction = typeof info.onConfirm === 'function';
 
       const handleConfirm = () => {
         if (handledInfoRef.current === info) return;
@@ -741,32 +814,48 @@
           onClick={() => onClose()}
         >
           <div
-            className="w-full max-w-sm bg-slate-900 border border-slate-700/90 rounded-2xl p-5 shadow-2xl space-y-4"
+            className={`w-full max-w-sm bg-slate-900 border rounded-2xl p-5 shadow-2xl space-y-4 ${
+              !hasAction && info.danger ? 'border-rose-500/45' : 'border-slate-700/90'
+            }`}
             onClick={(e) => e.stopPropagation()}
           >
-            <h3 className="text-base font-bold text-slate-100">{info.title}</h3>
+            <h3 className={`text-base font-bold ${!hasAction && info.danger ? 'text-rose-300' : 'text-slate-100'}`}>
+              {info.title}
+            </h3>
             <p className="text-xs text-slate-300 leading-relaxed whitespace-pre-line">{info.message}</p>
             <div className="flex items-center justify-end gap-2 pt-2">
-              {!info.hideCancel && (
+              {hasAction ? (
+                <>
+                  {!info.hideCancel && (
+                    <button
+                      type="button"
+                      onClick={() => onClose()}
+                      className="px-4 py-2 rounded-xl text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-300 transition"
+                    >
+                      キャンセル
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleConfirm}
+                    className={`px-4 py-2 rounded-xl text-xs font-bold transition ${
+                      info.danger
+                        ? 'bg-rose-600 hover:bg-rose-500 text-white'
+                        : 'bg-sky-500 hover:bg-sky-400 text-slate-950'
+                    }`}
+                  >
+                    {info.confirmLabel || '実行する'}
+                  </button>
+                </>
+              ) : (
                 <button
                   type="button"
                   onClick={() => onClose()}
-                  className="px-4 py-2 rounded-xl text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-300 transition"
+                  className="px-4 py-2 rounded-xl text-xs font-bold bg-slate-700 hover:bg-slate-600 border border-slate-500/50 text-white transition"
                 >
-                  キャンセル
+                  {info.closeLabel || '閉じる'}
                 </button>
               )}
-              <button
-                type="button"
-                onClick={handleConfirm}
-                className={`px-4 py-2 rounded-xl text-xs font-bold transition ${
-                  info.danger
-                    ? 'bg-rose-600 hover:bg-rose-500 text-white'
-                    : 'bg-sky-500 hover:bg-sky-400 text-slate-950'
-                }`}
-              >
-                {info.confirmLabel || '実行する'}
-              </button>
             </div>
           </div>
         </div>
@@ -2298,6 +2387,7 @@
       onClose,
       onSetPlaylistItems,
       onToggleLoop,
+      onPlayFromStart,
       onPlayAt,
       onPrev,
       onNext,
@@ -2449,7 +2539,7 @@
                 <button
                   type="button"
                   disabled={playlistItems.length === 0}
-                  onClick={() => onPlayAt(0)}
+                  onClick={onPlayFromStart}
                   className="flex items-center gap-1 px-3 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-slate-950 font-bold text-xs transition"
                 >
                   <Icon.Play className="w-3.5 h-3.5" />
@@ -3055,10 +3145,11 @@
       const [playlistPlayback, setPlaylistPlayback] = useState(IDLE_PLAYLIST_STATE);
       const [showPlaylistModal, setShowPlaylistModal] = useState(false);
 
-      // Modals, Clock, Toasts, Processing
+      // Modals, Clock, Toasts, Processing, Persistent Storage Warning Banner
       const [showManual, setShowManual] = useState(false);
       const [confirmInfo, setConfirmInfo] = useState(null);
       const [toast, setToast] = useState(null);
+      const [storageWarning, setStorageWarning] = useState(null);
       const [isProcessing, setIsProcessing] = useState(false);
       const [processingText, setProcessingText] = useState('');
       const [clockStr, setClockStr] = useState('');
@@ -3086,6 +3177,7 @@
       const lastTimerMinuteRef = useRef('');
       const hasHydratedRef = useRef(false);
       const isHydratingRef = useRef(false);
+      const persistedBlobIdsRef = useRef(new Set());
       const toastTimerRef = useRef(null);
 
       useEffect(() => { audioCtxRef.current = audioCtx; }, [audioCtx]);
@@ -3099,6 +3191,20 @@
       useEffect(() => { playlistItemsRef.current = playlistItems; }, [playlistItems]);
       useEffect(() => { playlistLoopRef.current = playlistLoop; }, [playlistLoop]);
       useEffect(() => { playlistPlaybackRef.current = playlistPlayback; }, [playlistPlayback]);
+
+      // Write truthful pad metadata (hasBlob is true ONLY when confirmed persisted in IndexedDB)
+      const syncPadsMeta = useCallback((padsList) => {
+        if (!hasHydratedRef.current) return true;
+        const meta = padsList.map((p) => ({
+          id: p.id,
+          name: p.name,
+          fileName: p.fileName,
+          duration: p.duration,
+          hasBlob: !!p.blob && persistedBlobIdsRef.current.has(p.id),
+          settings: p.settings
+        }));
+        return safeLocalSet('tpad_pads_meta_v2', meta);
+      }, []);
 
       // Synchronous ref-backed updaters eliminate same-tick staleness across playingPads / pausedPads
       const updatePlayingPads = useCallback((updater) => {
@@ -3230,16 +3336,8 @@
 
       useEffect(() => {
         if (!hasHydratedRef.current) return;
-        const meta = pads.map((p) => ({
-          id: p.id,
-          name: p.name,
-          fileName: p.fileName,
-          duration: p.duration,
-          hasBlob: !!p.blob,
-          settings: p.settings
-        }));
-        safeLocalSet('tpad_pads_meta_v2', meta);
-      }, [pads]);
+        syncPadsMeta(pads);
+      }, [pads, syncPadsMeta]);
 
       // =======================================================================
       // Audio Engine Initialization & Saved Data Hydration
@@ -3285,6 +3383,11 @@
       const hydrateSavedData = useCallback(async (ctx) => {
         if (hasHydratedRef.current || isHydratingRef.current) return;
         isHydratingRef.current = true;
+
+        if (!safeStorage.isAvailable()) {
+          setStorageWarning('端末ストレージ（IndexedDB）を利用できない環境です。読み込んだ音源は再読込で消えるため、必ず SAVE (.tsp) で保存してください。');
+        }
+
         const savedMeta = safeLocalGet('tpad_pads_meta_v2', null);
         if (!Array.isArray(savedMeta) || savedMeta.length === 0) {
           isHydratingRef.current = false;
@@ -3299,6 +3402,9 @@
         }
 
         const failedRestores = [];
+        const nextPersistedSet = new Set();
+        let sawStorageReadErr = false;
+
         try {
           const restored = generateInitialPads();
           for (let i = 0; i < savedMeta.length && i < TOTAL_PADS; i++) {
@@ -3319,6 +3425,7 @@
               const padLabel = m.name || m.fileName || `Pad ${slotNum}`;
 
               const res = await safeStorage.getWithStatus(`padBlob_${i}`);
+              if (res.error) sawStorageReadErr = true;
               if (!res.value || typeof res.value.arrayBuffer !== 'function') {
                 failedRestores.push({
                   slotLabel,
@@ -3333,6 +3440,7 @@
                 restored[i].blob = res.value;
                 restored[i].buffer = audioBuffer;
                 restored[i].duration = audioBuffer.duration;
+                if (!res.fromMemory) nextPersistedSet.add(i);
               } catch (e) {
                 console.warn('[T-PAD] Restore skipped for pad', i, e);
                 failedRestores.push({
@@ -3343,8 +3451,14 @@
               }
             }
           }
+
+          persistedBlobIdsRef.current = nextPersistedSet;
           padsRef.current = restored;
           setPads(restored);
+
+          if (sawStorageReadErr) {
+            setStorageWarning('端末ストレージの読み込みでエラーが発生しました。念のため SAVE (.tsp) でバックアップを取ることをおすすめします。');
+          }
 
           if (failedRestores.length > 0) {
             const maxShow = 6;
@@ -3357,7 +3471,7 @@
             setConfirmInfo({
               title: '一部の保存済み音源を復元できませんでした',
               message: `以下のパッドは端末データの欠損または読み込みエラーのため音声を復元できませんでした：\n${lines.join('\n')}${extra}\n\n該当パッドに音源を再読み込みするか、バックアップ (.tsp) から復元してください。`,
-              confirmLabel: '確認',
+              closeLabel: '閉じる',
               hideCancel: true,
               danger: true,
               onConfirm: null
@@ -3367,10 +3481,11 @@
           isHydratingRef.current = false;
           // Mark hydrated only after restore completes so premature effects never wipe saved metadata
           hasHydratedRef.current = true;
+          syncPadsMeta(padsRef.current);
           setIsProcessing(false);
           setProcessingText('');
         }
-      }, []);
+      }, [syncPadsMeta]);
 
       const initAudio = useCallback(() => {
         try {
@@ -3532,20 +3647,12 @@
         }
       }, [cleanupPadNode, updatePausedPads, resetPlaylistPlaybackState]);
 
-      // Stop ONLY the active/paused playlist track without disturbing standalone pads
+      // Stop ALL playlist-owned active/paused nodes while keeping standalone pads untouched
       const stopPlaylistOnly = useCallback((mode = 'CUT', fadeSec = 0) => {
-        const curSession = playlistSessionRef.current;
-        const curUid = playlistPlaybackRef.current.activeUid;
-
         const targetActiveIds = [];
         Object.keys(activeAudioNodes.current).forEach((idStr) => {
           const id = parseInt(idStr, 10);
-          const node = activeAudioNodes.current[id];
-          if (
-            node &&
-            ((curSession && node.playlistSessionId === curSession) ||
-              (curUid && node.playlistEntryUid === curUid))
-          ) {
+          if (isPlaylistOwnedNode(activeAudioNodes.current[id])) {
             targetActiveIds.push(id);
           }
         });
@@ -3553,12 +3660,7 @@
         const targetPausedIds = [];
         Object.keys(pausedPadsRef.current).forEach((idStr) => {
           const id = parseInt(idStr, 10);
-          const pEntry = pausedPadsRef.current[id];
-          if (
-            pEntry &&
-            ((curSession && pEntry.playlistSessionId === curSession) ||
-              (curUid && pEntry.playlistEntryUid === curUid))
-          ) {
+          if (isPlaylistOwnedPaused(pausedPadsRef.current[id])) {
             targetPausedIds.push(id);
           }
         });
@@ -3697,7 +3799,7 @@
         }
       }, [updatePausedPads, resetPlaylistPlaybackState]);
 
-      const playPlaylistAtRef = useRef(() => {});
+      const playPlaylistExactRef = useRef(() => false);
 
       const startPadPlayback = useCallback((padId, options = {}) => {
         const {
@@ -3743,7 +3845,7 @@
               let changed = false;
               const next = {};
               Object.keys(prev).forEach((k) => {
-                if (parseInt(k, 10) !== padId && prev[k] && prev[k].fromPlaylist) {
+                if (parseInt(k, 10) !== padId && isPlaylistOwnedPaused(prev[k])) {
                   next[k] = {
                     ...prev[k],
                     fromPlaylist: false,
@@ -3872,11 +3974,9 @@
             if (!wasPausing && !wasStopping && pSession !== null && pSession === playlistSessionRef.current) {
               const list = playlistItemsRef.current;
               const curIdx = pUid ? list.findIndex((item) => item.uid === pUid) : -1;
-              const nextIdx = curIdx !== -1 ? curIdx + 1 : -1;
-              if (nextIdx !== -1 && nextIdx < list.length) {
-                playPlaylistAtRef.current(nextIdx, pSession);
-              } else if (playlistLoopRef.current && list.length > 0) {
-                playPlaylistAtRef.current(0, pSession);
+              const nextIdx = findNextPlayableIndex(list, padsRef.current, curIdx, playlistLoopRef.current);
+              if (nextIdx !== -1) {
+                playPlaylistExactRef.current(nextIdx, pSession);
               } else {
                 resetPlaylistPlaybackState();
               }
@@ -3936,50 +4036,24 @@
         return true;
       }, [ensureAudioEngine, showToast, stopPad, cleanupPadNode, updatePlayingPads, updatePausedPads, resetPlaylistPlaybackState]);
 
-      // Helper to locate next/previous playable track index (skips unloaded slots)
-      const findPlayablePlaylistIndex = useCallback((startIdx, direction = 1) => {
+      // Direct exact-index playlist runner (no hidden re-search or ambiguous direction)
+      const playPlaylistExact = useCallback((targetIdx, existingSession = null) => {
         const list = playlistItemsRef.current;
-        if (!list || list.length === 0) return -1;
-        const loop = playlistLoopRef.current;
-        let idx = startIdx;
-        let steps = 0;
-
-        while (steps < list.length) {
-          if (idx >= list.length) {
-            if (!loop) return -1;
-            idx = 0;
-          } else if (idx < 0) {
-            if (!loop) return -1;
-            idx = list.length - 1;
-          }
-          const candidate = list[idx];
-          if (candidate && padsRef.current[candidate.padId] && padsRef.current[candidate.padId].buffer) {
-            return idx;
-          }
-          idx += direction;
-          steps += 1;
-        }
-        return -1;
-      }, []);
-
-      // Playlist sequential runner
-      const playPlaylistAt = useCallback((idx, existingSession = null, direction = 1) => {
-        const list = playlistItemsRef.current;
-        if (!list || list.length === 0) {
+        const entry = targetIdx >= 0 && targetIdx < list.length ? list[targetIdx] : null;
+        if (!isPlayableEntry(entry, padsRef.current)) {
           resetPlaylistPlaybackState();
-          return;
+          showToast('再生可能な音源がプレイリスト内にありません', 'error');
+          return false;
         }
 
-        const prevSession = playlistSessionRef.current;
         const session = existingSession !== null ? existingSession : ++playlistSessionRef.current;
         if (existingSession === null) {
-          // Always stop the previous playlist track; only stop standalone pads when MODE === 'SWITCH'
+          // Stop ALL playlist-owned active/paused entries; only stop standalone pads when MODE === 'SWITCH'
           const stopStandaloneActive = playbackModeRef.current === 'SWITCH';
           Object.keys(activeAudioNodes.current).forEach((k) => {
             const id = parseInt(k, 10);
             const node = activeAudioNodes.current[id];
-            const isPrevPlaylistNode = !!(node && node.playlistSessionId !== null && node.playlistSessionId === prevSession);
-            if (stopStandaloneActive || isPrevPlaylistNode) {
+            if (stopStandaloneActive || isPlaylistOwnedNode(node)) {
               stopPad(id, 'CUT', 0, { immediate: true });
             }
           });
@@ -3987,7 +4061,7 @@
             let changed = false;
             const next = {};
             Object.keys(prev).forEach((k) => {
-              if (prev[k] && prev[k].fromPlaylist) {
+              if (isPlaylistOwnedPaused(prev[k])) {
                 changed = true;
               } else {
                 next[k] = prev[k];
@@ -3997,29 +4071,32 @@
           });
         }
 
-        const playableIdx = findPlayablePlaylistIndex(idx, direction);
-        if (playableIdx !== -1) {
-          const entry = list[playableIdx];
-          const ok = startPadPlayback(entry.padId, {
-            playlistSessionId: session,
-            playlistEntryUid: entry.uid,
-            ignoreMode: true
-          });
-          if (ok) {
-            setPlaylistPlaybackAtomic('playing', entry.uid);
-          } else {
-            resetPlaylistPlaybackState();
-          }
-          return;
+        const ok = startPadPlayback(entry.padId, {
+          playlistSessionId: session,
+          playlistEntryUid: entry.uid,
+          ignoreMode: true
+        });
+        if (ok) {
+          setPlaylistPlaybackAtomic('playing', entry.uid);
+        } else {
+          resetPlaylistPlaybackState();
         }
-
-        resetPlaylistPlaybackState();
-        showToast('再生可能な音源がプレイリスト内にありません', 'error');
-      }, [findPlayablePlaylistIndex, stopPad, startPadPlayback, updatePausedPads, setPlaylistPlaybackAtomic, resetPlaylistPlaybackState, showToast]);
+        return ok;
+      }, [stopPad, startPadPlayback, updatePausedPads, setPlaylistPlaybackAtomic, resetPlaylistPlaybackState, showToast]);
 
       useEffect(() => {
-        playPlaylistAtRef.current = playPlaylistAt;
-      }, [playPlaylistAt]);
+        playPlaylistExactRef.current = playPlaylistExact;
+      }, [playPlaylistExact]);
+
+      const startPlaylistFrom = useCallback((startIdx = 0) => {
+        const idx = findFirstPlayableIndex(playlistItemsRef.current, padsRef.current, startIdx);
+        if (idx === -1) {
+          resetPlaylistPlaybackState();
+          showToast('再生可能な音源がプレイリスト内にありません', 'error');
+          return;
+        }
+        playPlaylistExact(idx, null);
+      }, [playPlaylistExact, resetPlaylistPlaybackState, showToast]);
 
       const togglePlaylistPauseResume = useCallback(() => {
         const pb = playlistPlaybackRef.current;
@@ -4051,41 +4128,44 @@
       const skipPlaylistNext = useCallback(() => {
         const pb = playlistPlaybackRef.current;
         if (pb.status === 'idle' || !pb.activeUid) return;
-        const curIdx = playlistItemsRef.current.findIndex((item) => item.uid === pb.activeUid);
+        const list = playlistItemsRef.current;
+        const curIdx = list.findIndex((item) => item.uid === pb.activeUid);
         if (curIdx === -1) return;
-        const targetIdx = findPlayablePlaylistIndex(curIdx + 1, 1);
-        if (targetIdx !== -1) {
-          playPlaylistAt(targetIdx, null, 1);
+        const nextIdx = findNextPlayableIndex(list, padsRef.current, curIdx, playlistLoopRef.current);
+        if (nextIdx !== -1) {
+          playPlaylistExact(nextIdx, null);
         }
-      }, [findPlayablePlaylistIndex, playPlaylistAt]);
+      }, [playPlaylistExact]);
 
       const skipPlaylistPrev = useCallback(() => {
         const pb = playlistPlaybackRef.current;
         if (pb.status === 'idle' || !pb.activeUid) return;
-        const curIdx = playlistItemsRef.current.findIndex((item) => item.uid === pb.activeUid);
+        const list = playlistItemsRef.current;
+        const curIdx = list.findIndex((item) => item.uid === pb.activeUid);
         if (curIdx === -1) return;
-        const targetIdx = findPlayablePlaylistIndex(curIdx - 1, -1);
-        if (targetIdx !== -1) {
-          playPlaylistAt(targetIdx, null, -1);
-        } else {
-          playPlaylistAt(curIdx, null, 1);
+        const prevIdx = findPrevPlayableIndex(list, padsRef.current, curIdx, playlistLoopRef.current);
+        if (prevIdx !== -1) {
+          playPlaylistExact(prevIdx, null);
+        } else if (isPlayableEntry(list[curIdx], padsRef.current)) {
+          playPlaylistExact(curIdx, null);
         }
-      }, [findPlayablePlaylistIndex, playPlaylistAt]);
+      }, [playPlaylistExact]);
 
       const restartCurrentPlaylistTrack = useCallback(() => {
         const pb = playlistPlaybackRef.current;
         if (pb.status === 'idle' || !pb.activeUid) return;
-        const curIdx = playlistItemsRef.current.findIndex((item) => item.uid === pb.activeUid);
+        const list = playlistItemsRef.current;
+        const curIdx = list.findIndex((item) => item.uid === pb.activeUid);
         if (curIdx !== -1) {
-          playPlaylistAt(curIdx, null, 1);
+          playPlaylistExact(curIdx, null);
         }
-      }, [playPlaylistAt]);
+      }, [playPlaylistExact]);
 
       const canPlaylistPrev = isPlaylistPlaying;
       const canPlaylistNext = useMemo(() => {
         if (!isPlaylistPlaying || playlistIndex === -1) return false;
-        return findPlayablePlaylistIndex(playlistIndex + 1, 1) !== -1;
-      }, [isPlaylistPlaying, playlistIndex, playlistLoop, playlistItems, pads, findPlayablePlaylistIndex]);
+        return findNextPlayableIndex(playlistItems, pads, playlistIndex, playlistLoop) !== -1;
+      }, [isPlaylistPlaying, playlistIndex, playlistLoop, playlistItems, pads]);
 
       // =======================================================================
       // Pad File Upload, Rename, Volume, Swap, Delete
@@ -4109,7 +4189,7 @@
           const audioBuffer = await decodeAudioBuffer(engine.ctx, arr);
           const baseName = file.name.replace(/\.[^/.]+$/, '').slice(0, 22) || file.name.slice(0, 22);
 
-          setPads((prev) => prev.map((p) => (
+          const nextPads = padsRef.current.map((p) => (
             p.id === padId
               ? {
                   ...p,
@@ -4121,13 +4201,21 @@
                   settings: { ...p.settings, start: 0, end: 1 }
                 }
               : p
-          )));
+          ));
+          padsRef.current = nextPads;
+          setPads(nextPads);
+
           const saveRes = await safeStorage.set(`padBlob_${padId}`, file);
           if (saveRes.persisted) {
+            persistedBlobIdsRef.current.add(padId);
+            syncPadsMeta(padsRef.current);
             showToast(`「${baseName}」を読み込みました`, 'success');
           } else {
+            persistedBlobIdsRef.current.delete(padId);
+            syncPadsMeta(padsRef.current);
+            setStorageWarning(`音源の端末保存に失敗しました（${saveRes.reason}）。再読込で消えるため SAVE (.tsp) で保存してください。`);
             showToast(
-              `「${baseName}」を読み込みましたが、端末保存に失敗しました（再読込で消えるため .tsp 保存を推奨）`,
+              `「${baseName}」を読み込みましたが、端末保存に失敗しました（SAVE で .tsp 保存を推奨）`,
               'error',
               6000
             );
@@ -4139,16 +4227,20 @@
           setIsProcessing(false);
           setProcessingText('');
         }
-      }, [ensureAudioEngine, cleanupPadNode, showToast]);
+      }, [ensureAudioEngine, cleanupPadNode, syncPadsMeta, showToast]);
 
       const updatePad = useCallback((padId, patch) => {
-        setPads((prev) => prev.map((p) => (p.id === padId ? { ...p, ...patch } : p)));
+        const nextPads = padsRef.current.map((p) => (p.id === padId ? { ...p, ...patch } : p));
+        padsRef.current = nextPads;
+        setPads(nextPads);
       }, []);
 
       const updatePadSettings = useCallback((padId, newSettings) => {
-        setPads((prev) => prev.map((p) => (
+        const nextPads = padsRef.current.map((p) => (
           p.id === padId ? { ...p, settings: { ...p.settings, ...newSettings } } : p
-        )));
+        ));
+        padsRef.current = nextPads;
+        setPads(nextPads);
         const ctx = audioCtxRef.current;
         if (typeof newSettings.volume === 'number' && activeAudioNodes.current[padId] && ctx) {
           try {
@@ -4159,16 +4251,21 @@
 
       const deletePadAudio = useCallback(async (padId) => {
         cleanupPadNode(padId, null, { clearPaused: true, resetPlaylistIfOwned: true });
-        setPads((prev) => prev.map((p) => (p.id === padId ? generateEmptyPad(padId) : p)));
+        persistedBlobIdsRef.current.delete(padId);
+        const nextPads = padsRef.current.map((p) => (p.id === padId ? generateEmptyPad(padId) : p));
+        padsRef.current = nextPads;
+        setPads(nextPads);
         commitPlaylistItems(playlistItemsRef.current.filter((item) => item.padId !== padId));
         if (editingPadId === padId) setEditingPadId(null);
         const delRes = await safeStorage.del(`padBlob_${padId}`);
+        syncPadsMeta(padsRef.current);
         if (delRes.persisted) {
           showToast('パッドを初期化しました', 'info');
         } else {
+          setStorageWarning(`端末ストレージの更新に失敗しました（${delRes.reason}）。必要に応じて SAVE (.tsp) をご利用ください。`);
           showToast('パッドを初期化しましたが、端末ストレージの削除に失敗しました', 'error', 5000);
         }
-      }, [cleanupPadNode, commitPlaylistItems, editingPadId, showToast]);
+      }, [cleanupPadNode, commitPlaylistItems, editingPadId, syncPadsMeta, showToast]);
 
       const requestDeletePad = useCallback((padId) => {
         const target = padsRef.current[padId];
@@ -4222,13 +4319,21 @@
           nextA.blob ? safeStorage.set(`padBlob_${aId}`, nextA.blob) : safeStorage.del(`padBlob_${aId}`),
           nextB.blob ? safeStorage.set(`padBlob_${bId}`, nextB.blob) : safeStorage.del(`padBlob_${bId}`)
         ]).then(([resA, resB]) => {
+          if (nextA.blob && resA.persisted) persistedBlobIdsRef.current.add(aId);
+          else persistedBlobIdsRef.current.delete(aId);
+          if (nextB.blob && resB.persisted) persistedBlobIdsRef.current.add(bId);
+          else persistedBlobIdsRef.current.delete(bId);
+          syncPadsMeta(padsRef.current);
+
           if (resA.persisted && resB.persisted) {
             showToast('パッドの位置を入れ替えました', 'success');
           } else {
-            showToast('位置を入れ替えましたが、端末保存に失敗しました（.tsp保存を推奨）', 'error', 5500);
+            const errReason = (!resA.persisted && resA.reason) || (!resB.persisted && resB.reason) || '保存エラー';
+            setStorageWarning(`パッド入れ替えの端末保存に失敗しました（${errReason}）。SAVE (.tsp) でのバックアップをおすすめします。`);
+            showToast('位置を入れ替えましたが、端末保存に失敗しました（SAVE で .tsp 保存を推奨）', 'error', 5500);
           }
         });
-      }, [swapSourceId, cleanupPadNode, commitPlaylistItems, showToast]);
+      }, [swapSourceId, cleanupPadNode, commitPlaylistItems, syncPadsMeta, showToast]);
 
       // Main Pad Trigger Dispatcher
       const triggerPad = useCallback((padId) => {
@@ -4342,7 +4447,7 @@
       }, [isReady, editingPadId, confirmInfo, editingPageIdx, showManual, editMode, gridSize, triggerPad, stopAllPads]);
 
       // =======================================================================
-      // Project Export (.tsp) & Import (.tsp) via JSZip
+      // Project Export (.tsp) & Two-Phase Atomic Import (.tsp) via JSZip
       // =======================================================================
       const handleExportProject = async () => {
         if (!window.JSZip) {
@@ -4356,8 +4461,9 @@
           const audioFolder = zip.folder('audio');
 
           const padsManifest = [];
-          for (let i = 0; i < pads.length; i++) {
-            const p = pads[i];
+          const currentPads = padsRef.current;
+          for (let i = 0; i < currentPads.length; i++) {
+            const p = currentPads[i];
             let audioPath = null;
             if (p.blob) {
               const extMatch = p.fileName && p.fileName.match(/\.[^/.]+$/);
@@ -4378,17 +4484,17 @@
           const projectJson = {
             version: 3,
             exportedAt: new Date().toISOString(),
-            pages,
+            pages: pagesRef.current,
             gridSize,
             showFaders,
-            playbackMode,
-            startMode: startTransition.mode,
-            stopMode: stopTransition.mode,
-            globalFadeInDuration: startTransition.duration,
-            globalFadeOutDuration: stopTransition.duration,
-            playlist: playlistItems.map((item) => item.padId),
-            playlistEntries: playlistItems,
-            playlistLoop,
+            playbackMode: playbackModeRef.current,
+            startMode: startTransitionRef.current.mode,
+            stopMode: stopTransitionRef.current.mode,
+            globalFadeInDuration: startTransitionRef.current.duration,
+            globalFadeOutDuration: stopTransitionRef.current.duration,
+            playlist: playlistItemsRef.current.map((item) => item.padId),
+            playlistEntries: playlistItemsRef.current,
+            playlistLoop: playlistLoopRef.current,
             pads: padsManifest
           };
 
@@ -4413,6 +4519,7 @@
         }
       };
 
+      // Two-phase import: validate & decode completely in memory before stopping live audio or touching IndexedDB
       const handleImportProject = async (file) => {
         if (!file) return;
         if (!window.JSZip) {
@@ -4426,59 +4533,92 @@
         }
 
         setIsProcessing(true);
-        setProcessingText('プロジェクトを読み込み中...');
-        stopAllPads('CUT', 0);
-        setEditingPadId(null);
-        setSwapSourceId(null);
-        setEditingPageIdx(null);
+        setProcessingText('プロジェクトを検証・読み込み中...');
 
         const decodeFailedPads = [];
-        let persistFailed = false;
+        let attemptedAudioCount = 0;
+        let decodedAudioCount = 0;
 
         try {
+          // ---- Phase 1: Pure validation & decode (ZERO side effects on live playback or storage) ----
           const zip = await window.JSZip.loadAsync(file);
           const projFile = zip.file('project.json');
           if (!projFile) throw new Error('project.json が見つかりません');
-          const projData = JSON.parse(await projFile.async('string'));
 
-          const nextPads = generateInitialPads();
-          for (let i = 0; i < TOTAL_PADS; i++) {
-            const delRes = await safeStorage.del(`padBlob_${i}`);
-            if (!delRes.persisted) persistFailed = true;
+          const projData = JSON.parse(await projFile.async('string'));
+          if (!projData || typeof projData !== 'object' || Array.isArray(projData)) {
+            throw new Error('project.json の形式が不正です');
+          }
+          if (!Array.isArray(projData.pads)) {
+            throw new Error('パッド情報が見つかりません');
           }
 
-          if (Array.isArray(projData.pads)) {
-            for (const pm of projData.pads) {
-              if (pm == null || pm.id < 0 || pm.id >= TOTAL_PADS) continue;
-              nextPads[pm.id] = {
-                ...nextPads[pm.id],
-                name: pm.name || nextPads[pm.id].name,
-                fileName: pm.fileName || '',
-                duration: 0,
-                settings: { ...nextPads[pm.id].settings, ...(pm.settings || {}) }
-              };
-              const audioPath = pm.audioPath;
-              if (audioPath && zip.file(audioPath)) {
-                try {
-                  const audioBlob = await zip.file(audioPath).async('blob');
-                  const arr = await audioBlob.arrayBuffer();
-                  const buf = await decodeAudioBuffer(engine.ctx, arr);
-                  nextPads[pm.id].blob = audioBlob;
-                  nextPads[pm.id].buffer = buf;
-                  nextPads[pm.id].duration = buf.duration;
-                  const setRes = await safeStorage.set(`padBlob_${pm.id}`, audioBlob);
-                  if (!setRes.persisted) persistFailed = true;
-                } catch (decErr) {
-                  console.warn('[T-PAD] Audio decode skipped for pad', pm.id, decErr);
-                  decodeFailedPads.push(pm.name || pm.fileName || `Pad ${(pm.id % PADS_PER_PAGE_MAX) + 1}`);
-                }
+          const nextPads = generateInitialPads();
+          const maxDbGain = dbToGain(MAX_DB);
+
+          for (const pm of projData.pads) {
+            if (!pm || typeof pm !== 'object') continue;
+            if (!Number.isInteger(pm.id) || pm.id < 0 || pm.id >= TOTAL_PADS) continue;
+
+            const rawS = pm.settings && typeof pm.settings === 'object' ? pm.settings : {};
+            const rawStart = Number.isFinite(Number(rawS.start)) ? Math.max(0, Math.min(0.998, Number(rawS.start))) : 0;
+            const rawEnd = Number.isFinite(Number(rawS.end)) ? Math.max(rawStart + 0.002, Math.min(1, Number(rawS.end))) : 1;
+            const safeVol = Number.isFinite(Number(rawS.volume)) ? Math.max(0, Math.min(maxDbGain, Number(rawS.volume))) : 1.0;
+            const safeFadeIn = Number.isFinite(Number(rawS.fadeIn)) ? Math.max(0, Math.min(15, Number(rawS.fadeIn))) : 0;
+            const safeFadeOut = Number.isFinite(Number(rawS.fadeOut)) ? Math.max(0, Math.min(15, Number(rawS.fadeOut))) : 0;
+
+            nextPads[pm.id] = {
+              ...nextPads[pm.id],
+              name: typeof pm.name === 'string' && pm.name ? pm.name : nextPads[pm.id].name,
+              fileName: typeof pm.fileName === 'string' ? pm.fileName : '',
+              duration: 0,
+              settings: {
+                ...nextPads[pm.id].settings,
+                ...rawS,
+                start: rawStart,
+                end: rawEnd,
+                volume: safeVol,
+                fadeIn: safeFadeIn,
+                fadeOut: safeFadeOut,
+                loop: !!rawS.loop,
+                timerEnabled: !!rawS.timerEnabled,
+                timerTime: typeof rawS.timerTime === 'string' ? rawS.timerTime : '12:00'
+              }
+            };
+
+            const audioPath = pm.audioPath;
+            if (typeof audioPath === 'string' && audioPath && zip.file(audioPath)) {
+              attemptedAudioCount += 1;
+              try {
+                const audioBlob = await zip.file(audioPath).async('blob');
+                const arr = await audioBlob.arrayBuffer();
+                const buf = await decodeAudioBuffer(engine.ctx, arr);
+                nextPads[pm.id].blob = audioBlob;
+                nextPads[pm.id].buffer = buf;
+                nextPads[pm.id].duration = buf.duration;
+                decodedAudioCount += 1;
+              } catch (decErr) {
+                console.warn('[T-PAD] Audio decode skipped for pad', pm.id, decErr);
+                decodeFailedPads.push(nextPads[pm.id].name || nextPads[pm.id].fileName || `Pad ${(pm.id % PADS_PER_PAGE_MAX) + 1}`);
               }
             }
           }
 
+          if (attemptedAudioCount > 0 && decodedAudioCount === 0) {
+            throw new Error('プロジェクト内のすべての音声ファイルのデコードに失敗しました');
+          }
+
+          // ---- Phase 2: Atomic commit (live audio is stopped ONLY after import succeeds) ----
+          setProcessingText('プロジェクトを適用・保存中...');
+          stopAllPads('CUT', 0);
+          setEditingPadId(null);
+          setSwapSourceId(null);
+          setEditingPageIdx(null);
+
           hasHydratedRef.current = true;
           padsRef.current = nextPads;
           setPads(nextPads);
+
           if (Array.isArray(projData.pages) && projData.pages.length === PAGES_COUNT) {
             setPages(projData.pages);
           }
@@ -4510,6 +4650,34 @@
           }
           if (typeof projData.playlistLoop === 'boolean') setPlaylistLoop(projData.playlistLoop);
 
+          // Persist blobs strictly after commit (update occupied slots, delete empty slots)
+          const nextPersistedSet = new Set();
+          let persistFailed = false;
+          let firstPersistErr = '';
+          for (let i = 0; i < TOTAL_PADS; i++) {
+            if (nextPads[i].blob) {
+              const setRes = await safeStorage.set(`padBlob_${i}`, nextPads[i].blob);
+              if (setRes.persisted) {
+                nextPersistedSet.add(i);
+              } else {
+                persistFailed = true;
+                if (!firstPersistErr && setRes.reason) firstPersistErr = setRes.reason;
+              }
+            } else {
+              const delRes = await safeStorage.del(`padBlob_${i}`);
+              if (!delRes.persisted) {
+                persistFailed = true;
+                if (!firstPersistErr && delRes.reason) firstPersistErr = delRes.reason;
+              }
+            }
+          }
+          persistedBlobIdsRef.current = nextPersistedSet;
+          syncPadsMeta(nextPads);
+
+          if (persistFailed) {
+            setStorageWarning(`プロジェクトの端末保存に失敗しました（${firstPersistErr || '保存エラー'}）。再読込で消える可能性があります。`);
+          }
+
           if (decodeFailedPads.length > 0 || persistFailed) {
             const notes = [];
             if (decodeFailedPads.length > 0) notes.push(`デコード失敗: ${decodeFailedPads.length}件`);
@@ -4519,8 +4687,12 @@
             showToast('プロジェクトを読み込みました', 'success');
           }
         } catch (err) {
-          console.error('[T-PAD] Import error:', err);
-          showToast('プロジェクトファイルの読み込みに失敗しました', 'error');
+          console.error('[T-PAD] Import error (current session preserved):', err);
+          showToast(
+            `読込に失敗したため現在の演奏とデータを維持しました（${err && err.message ? err.message : 'ファイル形式エラー'}）`,
+            'error',
+            6000
+          );
         } finally {
           setIsProcessing(false);
           setProcessingText('');
@@ -4974,6 +5146,29 @@
             </div>
           </header>
 
+          {/* Persistent Storage Warning Banner (Hidden during normal persistent operation) */}
+          {storageWarning && (
+            <div className="relative z-10 bg-rose-950/60 border-b border-rose-500/45 px-4 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-200 shrink-0">
+              <span className="font-semibold">{storageWarning}</span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleExportProject}
+                  className="px-2.5 py-0.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold text-[11px]"
+                >
+                  SAVE (.tsp)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStorageWarning(null)}
+                  className="px-2 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-[11px]"
+                >
+                  閉じる
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* EDIT Mode Banner */}
           {editMode && (
             <div className="relative z-10 bg-amber-500/15 border-b border-amber-400/40 px-4 py-1.5 flex items-center justify-between text-xs text-amber-200 shrink-0">
@@ -5083,7 +5278,8 @@
                 onClose={() => setShowPlaylistModal(false)}
                 onSetPlaylistItems={commitPlaylistItems}
                 onToggleLoop={() => setPlaylistLoop((v) => !v)}
-                onPlayAt={(idx) => playPlaylistAt(idx)}
+                onPlayFromStart={() => startPlaylistFrom(0)}
+                onPlayAt={(idx) => playPlaylistExact(idx, null)}
                 onPrev={skipPlaylistPrev}
                 onNext={skipPlaylistNext}
                 onRestart={restartCurrentPlaylistTrack}
@@ -5123,7 +5319,7 @@
               if (f) {
                 setConfirmInfo({
                   title: 'プロジェクトの読み込み',
-                  message: `「${f.name}」を読み込みますか？\n現在のパッドと設定は上書きされます。`,
+                  message: `「${f.name}」を読み込みますか？\n検証に成功した場合のみ、現在のパッドと設定が上書きされます。`,
                   confirmLabel: '読み込む',
                   danger: false,
                   onConfirm: () => handleImportProject(f)
