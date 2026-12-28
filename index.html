@@ -258,9 +258,10 @@
       { id: 3, name: 'Page 4', color: 'violet' }
     ];
 
-    // Atomic idle playlist state & single declarative reducer (single source of truth)
+    // Atomic idle playlist state, operation lock & unified hydration state
     const IDLE_PLAYLIST_STATE = Object.freeze({ status: 'idle', activeUid: null, sessionId: null });
     const IDLE_OPERATION = Object.freeze({ id: 0, kind: 'idle', label: '', blocking: false });
+    const INITIAL_HYDRATION_STATE = Object.freeze({ status: 'pending', canRetry: false, message: null });
     const PLAYLIST_ALLOWED_TRANSITIONS = Object.freeze({
       idle: ['idle', 'switching'],
       switching: ['switching', 'playing', 'stopping', 'idle'],
@@ -362,6 +363,51 @@
         default:
           return { ok: false, state: curState };
       }
+    };
+
+    // Pure multi-step evaluator: verifies every transition edge without emitting intermediate idle/switching states
+    const runPlaylistTransitionChain = (initialState, actions, lastStartedSession) => {
+      let cur = initialState || IDLE_PLAYLIST_STATE;
+      let startedSessionId = null;
+      for (const action of actions) {
+        if (action && action.type === 'START_SESSION') {
+          if (!Number.isInteger(action.sessionId) || action.sessionId <= lastStartedSession) {
+            return { ok: false, state: initialState || IDLE_PLAYLIST_STATE, startedSessionId: null };
+          }
+        }
+        const res = reducePlaylistState(cur, action);
+        if (!res.ok) {
+          return { ok: false, state: initialState || IDLE_PLAYLIST_STATE, startedSessionId: null };
+        }
+        if (action && action.type === 'START_SESSION') {
+          startedSessionId = action.sessionId;
+        }
+        cur = res.state;
+      }
+      return { ok: true, state: cur, startedSessionId };
+    };
+
+    // Detaches & releases every node via the single release owner, with hard fallback on broken contexts
+    const detachNodesSync = (nodesMap, releaseFn) => {
+      if (!nodesMap) return;
+      Object.keys(nodesMap).forEach((k) => {
+        const node = nodesMap[k];
+        if (!node) return;
+        try {
+          releaseFn(node, { mode: 'immediate' });
+        } catch (e) {
+          node.endedHandled = true;
+          node.phase = 'released';
+          node.disconnected = true;
+          if (node.fallbackTimer) { clearTimeout(node.fallbackTimer); node.fallbackTimer = null; }
+          if (node.disconnectTimer) { clearTimeout(node.disconnectTimer); node.disconnectTimer = null; }
+          try { node.source.onended = null; } catch (err) {}
+          try { node.source.stop(); } catch (err) {}
+          try { node.source.disconnect(); } catch (err) {}
+          try { node.envGain.disconnect(); } catch (err) {}
+          try { node.volGain.disconnect(); } catch (err) {}
+        }
+      });
     };
 
     const STORAGE_KEY_PLAYLIST_V2 = 'tpad_playlist_v2';
@@ -571,22 +617,6 @@
 
     const clearTimerSafe = (id) => {
       if (id !== null && id !== undefined) clearTimeout(id);
-    };
-
-    const withTimeout = (promise, ms = 3500) => {
-      let timerId = null;
-      return Promise.race([
-        promise,
-        new Promise((_, reject) => {
-          timerId = setTimeout(() => {
-            timerId = null;
-            reject(new Error('IDB timeout'));
-          }, ms);
-        })
-      ]).finally(() => {
-        clearTimerSafe(timerId);
-        timerId = null;
-      });
     };
 
     // Shares the exact 'keyval-store' / 'keyval' database schema with idb-keyval v6
@@ -3681,7 +3711,7 @@
       const [playlistPlayback, setPlaylistPlayback] = useState(IDLE_PLAYLIST_STATE);
       const [showPlaylistModal, setShowPlaylistModal] = useState(false);
 
-      // Modals, Clock, Toasts, Operation Lock, Structured Storage Issue State
+      // Modals, Clock, Toasts, Operation Lock, Unified Hydration & Storage Issue State
       const [showManual, setShowManual] = useState(false);
       const [confirmInfo, setConfirmInfo] = useState(null);
       const [alertInfo, setAlertInfo] = useState(null);
@@ -3689,7 +3719,7 @@
       const [storageIssue, setStorageIssue] = useState(null);
       const [unpersistedPadIds, setUnpersistedPadIds] = useState([]);
       const [unreadPadIds, setUnreadPadIds] = useState([]);
-      const [hydrationFailed, setHydrationFailed] = useState(false);
+      const [hydrationState, setHydrationState] = useState(INITIAL_HYDRATION_STATE);
       const [activeOp, setActiveOp] = useState(IDLE_OPERATION);
       const [clockStr, setClockStr] = useState('');
 
@@ -3719,6 +3749,7 @@
       const lastTimerMinuteRef = useRef('');
       const hasHydratedRef = useRef(false);
       const isHydratingRef = useRef(false);
+      const hydrationStateRef = useRef(INITIAL_HYDRATION_STATE);
       const persistedBlobIdsRef = useRef(new Set());
       // Map<padId, { duration: number, decodeFailCount: number, reasonKind: 'read' | 'decode' }>
       const unreadableMetaFallbackRef = useRef(new Map());
@@ -3800,6 +3831,20 @@
         setActiveOp(IDLE_OPERATION);
       }, []);
 
+      // Single atomic setter for unified hydrationState (sole source of truth for restore status & retry eligibility)
+      const setHydrationStateAtomic = useCallback((next) => {
+        const prev = hydrationStateRef.current;
+        if (
+          prev.status === next.status &&
+          prev.canRetry === next.canRetry &&
+          prev.message === next.message
+        ) {
+          return;
+        }
+        hydrationStateRef.current = next;
+        setHydrationState(next);
+      }, []);
+
       // Single source of truth helpers for unpersisted & unread blob IDs
       const getUnpersistedPadIds = useCallback((padsList = padsRef.current) => {
         const nextIds = [];
@@ -3822,6 +3867,13 @@
         return nextIds;
       }, []);
 
+      const clearStorageIssueIfHealthy = useCallback((padsList = padsRef.current) => {
+        if (hydrationStateRef.current.status !== 'ready') return;
+        if (getUnpersistedPadIds(padsList).length > 0) return;
+        if (getUnreadPadIds(padsList).length > 0) return;
+        setStorageIssue(null);
+      }, [getUnpersistedPadIds, getUnreadPadIds]);
+
       const refreshPersistenceState = useCallback((padsList = padsRef.current) => {
         const nextUnpersisted = getUnpersistedPadIds(padsList);
         const nextUnread = getUnreadPadIds(padsList);
@@ -3835,8 +3887,12 @@
             ? prev
             : nextUnread
         ));
+        // Automatically promote 'partial' -> 'ready' when every unread slot has been resolved
+        if (hydrationStateRef.current.status === 'partial' && nextUnread.length === 0) {
+          setHydrationStateAtomic(Object.freeze({ status: 'ready', canRetry: false, message: null }));
+        }
         return nextUnpersisted;
-      }, [getUnpersistedPadIds, getUnreadPadIds]);
+      }, [getUnpersistedPadIds, getUnreadPadIds, setHydrationStateAtomic]);
 
       const reportStorageIssue = useCallback((res, fallbackTitle = '端末保存に失敗しました') => {
         if (!res || res.ok) return;
@@ -3847,6 +3903,97 @@
           retryable: !!res.retryable
         });
       }, []);
+
+      // Single unified outcome handler shared by initial hydrateSavedData() and retryHydrateUnreadPads()
+      const applyHydrationOutcome = useCallback(({
+        failedBeforeCommit = false,
+        fatalRes = null,
+        unexpectedError = null,
+        metaSaved = true,
+        failedRestores = [],
+        showAlertOnFailure = true
+      }) => {
+        const remainingUnread = getUnreadPadIds(padsRef.current);
+        const remainingUnpersisted = getUnpersistedPadIds(padsRef.current);
+        const isPermanentUnavailable = !!(fatalRes && (fatalRes.code === 'UNAVAILABLE' || fatalRes.code === 'SECURITY'));
+
+        let nextHydration;
+        if (failedBeforeCommit) {
+          nextHydration = Object.freeze({
+            status: 'failed',
+            canRetry: !isPermanentUnavailable,
+            message: unexpectedError
+              ? `保存データの復元中にエラーが発生しました（${unexpectedError.message || '不明なエラー'}）。`
+              : 'オーディオエンジンの初期化完了前に復元に失敗しました。'
+          });
+        } else if (remainingUnread.length > 0) {
+          nextHydration = Object.freeze({
+            status: 'partial',
+            canRetry: !isPermanentUnavailable,
+            message: fatalRes && fatalRes.message
+              ? `保存済み音源の読み込みに失敗しました：${fatalRes.message}`
+              : `一部の保存済み音源（${remainingUnread.length}件）を読み込めませんでした。`
+          });
+        } else {
+          nextHydration = Object.freeze({ status: 'ready', canRetry: false, message: null });
+        }
+
+        setHydrationStateAtomic(nextHydration);
+        refreshPersistenceState(padsRef.current);
+
+        if (!metaSaved) {
+          setStorageIssue({
+            message: '設定情報（localStorage）の保存に失敗しました。再読込すると変更が失われるため SAVE (.tsp) を推奨します。',
+            code: 'QUOTA',
+            retryable: false
+          });
+        } else if (nextHydration.status !== 'ready') {
+          setStorageIssue({
+            message: `${nextHydration.message}${nextHydration.canRetry ? '「復元を再試行」からお試しください。' : ' SAVE (.tsp) からの復元をお試しください。'}`,
+            code: fatalRes ? (fatalRes.code || 'READ_ERROR') : 'READ_ERROR',
+            retryable: false
+          });
+        } else if (remainingUnpersisted.length === 0) {
+          setStorageIssue(null);
+        }
+
+        if (showAlertOnFailure && (failedBeforeCommit || failedRestores.length > 0 || !metaSaved)) {
+          if (failedBeforeCommit) {
+            setAlertInfo({
+              title: '保存済み音源の復元が中断されました',
+              message: `${nextHydration.message}\n保存メタデータは保護されています。${nextHydration.canRetry ? '上部バーの「復元を再試行」ボタンを押すか、' : ''}バックアップ (.tsp) から復元してください。`,
+              closeLabel: '閉じる',
+              danger: true
+            });
+          } else {
+            const maxShow = 6;
+            const sections = [];
+            if (failedRestores.length > 0) {
+              const lines = failedRestores.slice(0, maxShow).map(
+                (f) => `・[${f.slotLabel}] ${f.name}（${f.reason}）`
+              );
+              const extra = failedRestores.length > maxShow ? `\n…ほか ${failedRestores.length - maxShow} 件` : '';
+              sections.push(`以下のパッドは端末データの欠損または読み込みエラーのため音声を復元できませんでした：\n${lines.join('\n')}${extra}`);
+            }
+            if (!metaSaved) {
+              sections.push('※ 復元後の設定情報（localStorage）の保存にも失敗しました。再読込すると変更が失われるため SAVE (.tsp) を推奨します。');
+            }
+            sections.push(
+              nextHydration.canRetry
+                ? '上部バーの「復元を再試行」か、該当パッドへの再読み込み / バックアップ (.tsp) からの復元をお試しください。'
+                : '該当パッドへの再読み込み、またはバックアップ (.tsp) からの復元をお試しください。'
+            );
+            setAlertInfo({
+              title: '一部の保存済み音源を復元できませんでした',
+              message: sections.join('\n\n'),
+              closeLabel: '閉じる',
+              danger: true
+            });
+          }
+        }
+
+        return { nextHydration, remainingUnread, remainingUnpersisted };
+      }, [getUnreadPadIds, getUnpersistedPadIds, setHydrationStateAtomic, refreshPersistenceState]);
 
       // Write truthful pad metadata (preserves hasBlob only for transient read failures or 1st generic decode retry)
       const syncPadsMeta = useCallback((padsList = padsRef.current) => {
@@ -4049,25 +4196,16 @@
         setStopTransition(next);
       }, []);
 
-      // Single dispatcher for playlistPlayback (sole source of truth for status / activeUid / sessionId)
-      const dispatchPlaylist = useCallback((action) => {
-        if (
-          action &&
-          action.type === 'START_SESSION' &&
-          (!Number.isInteger(action.sessionId) || action.sessionId <= lastStartedPlaylistSessionRef.current)
-        ) {
-          return false;
-        }
+      // Single atomic chain committer (publishes playlistPlayback strictly once after validation)
+      const commitPlaylistChain = useCallback((actions) => {
         const prev = playlistPlaybackRef.current;
-        const result = reducePlaylistState(prev, action);
+        const result = runPlaylistTransitionChain(prev, actions, lastStartedPlaylistSessionRef.current);
         if (!result.ok) {
-          if (action && action.logRejected) {
-            console.warn(`[T-PAD] Playlist action rejected: ${action.type} from ${prev.status}`);
-          }
           return false;
         }
-        if (action.type === 'START_SESSION') {
-          lastStartedPlaylistSessionRef.current = action.sessionId;
+        if (result.startedSessionId !== null) {
+          playlistSessionSeqRef.current = Math.max(playlistSessionSeqRef.current, result.startedSessionId);
+          lastStartedPlaylistSessionRef.current = result.startedSessionId;
         }
         if (!arePlaylistStatesEqual(result.state, prev)) {
           playlistPlaybackRef.current = result.state;
@@ -4075,6 +4213,9 @@
         }
         return true;
       }, []);
+
+      // Single dispatcher for single-step transitions (sole source of truth for status / activeUid / sessionId)
+      const dispatchPlaylist = useCallback((action) => commitPlaylistChain([action]), [commitPlaylistChain]);
 
       const isCurrentPlaylistSession = useCallback((sessionId) => {
         const cur = playlistPlaybackRef.current;
@@ -4086,378 +4227,7 @@
       ), [dispatchPlaylist]);
 
       // =======================================================================
-      // Audio Engine Initialization (Epoch-Isolated Recovery) & Hydration
-      // =======================================================================
-      const ensureAudioEngine = useCallback(() => {
-        const existingCtx = audioCtxRef.current;
-        const existingMaster = masterNodesRef.current;
-        if (existingCtx && existingCtx.state !== 'closed' && existingMaster && existingMaster.gain) {
-          if (existingCtx.state === 'suspended' || existingCtx.state === 'interrupted') {
-            existingCtx.resume().catch((err) => {
-              console.warn('[T-PAD] AudioContext resume failed:', err);
-            });
-          }
-          return { ctx: existingCtx, master: existingMaster };
-        }
-
-        const AC = window.AudioContext || window.webkitAudioContext;
-        if (!AC) return null;
-
-        // Isolate any dead/broken context immediately without triggering re-entrant state resets yet
-        const oldCtx = existingCtx;
-        const oldNodes = oldCtx ? activeAudioNodes.current : null;
-        if (oldCtx) {
-          audioEngineEpochRef.current += 1;
-          try { oldCtx.onstatechange = null; } catch (e) {}
-          activeAudioNodes.current = {};
-          audioCtxRef.current = null;
-          masterNodesRef.current = { gain: null, analyserL: null, analyserR: null };
-        }
-
-        const detachOldNodes = (nodesMap) => {
-          if (!nodesMap) return;
-          Object.keys(nodesMap).forEach((k) => {
-            const node = nodesMap[k];
-            if (!node) return;
-            node.endedHandled = true;
-            node.phase = 'released';
-            node.disconnected = true;
-            if (node.fallbackTimer) {
-              clearTimeout(node.fallbackTimer);
-              node.fallbackTimer = null;
-            }
-            if (node.disconnectTimer) {
-              clearTimeout(node.disconnectTimer);
-              node.disconnectTimer = null;
-            }
-            try { node.source.onended = null; } catch (e) {}
-            try { node.source.disconnect(); } catch (e) {}
-            try { node.envGain.disconnect(); } catch (e) {}
-            try { node.volGain.disconnect(); } catch (e) {}
-          });
-        };
-
-        const closeOldCtxDeferred = (ctxToClose) => {
-          if (!ctxToClose || ctxToClose.state === 'closed') return;
-          setTimeout(() => {
-            try {
-              if (ctxToClose.state !== 'closed') ctxToClose.close().catch(() => {});
-            } catch (e) {}
-          }, 0);
-        };
-
-        let ctx = null;
-        const myEpoch = ++audioEngineEpochRef.current;
-        try {
-          ctx = new AC();
-          const gain = ctx.createGain();
-          gain.gain.value = 1.0;
-
-          const splitter = ctx.createChannelSplitter(2);
-          const analyserL = ctx.createAnalyser();
-          const analyserR = ctx.createAnalyser();
-          analyserL.fftSize = 1024;
-          analyserR.fftSize = 1024;
-          analyserL.smoothingTimeConstant = 0.45;
-          analyserR.smoothingTimeConstant = 0.45;
-
-          gain.connect(ctx.destination);
-          gain.connect(splitter);
-          splitter.connect(analyserL, 0);
-          splitter.connect(analyserR, 1);
-
-          ctx.onstatechange = () => {
-            if (audioCtxRef.current === ctx && audioEngineEpochRef.current === myEpoch && ctx.state === 'closed') {
-              audioEngineEpochRef.current += 1;
-              try { ctx.onstatechange = null; } catch (e) {}
-              const closedNodes = activeAudioNodes.current;
-              activeAudioNodes.current = {};
-              audioCtxRef.current = null;
-              masterNodesRef.current = { gain: null, analyserL: null, analyserR: null };
-              detachOldNodes(closedNodes);
-              updatePlayingPads({});
-              updatePausedPads({});
-              resetPlaylistPlaybackState();
-              setAudioCtx(null);
-              setMasterNodes({ gain: null, analyserL: null, analyserR: null });
-              showToast('オーディオ出力が閉じられました。パッドをタップすると再起動します', 'error', 5000);
-            }
-          };
-
-          if (ctx.state === 'suspended' || ctx.state === 'interrupted') {
-            ctx.resume().catch((err) => {
-              console.warn('[T-PAD] Initial AudioContext resume failed:', err);
-            });
-          }
-
-          const master = { gain, analyserL, analyserR };
-          // Commit new engine refs BEFORE detaching old nodes, updating React states, or closing oldCtx
-          audioCtxRef.current = ctx;
-          masterNodesRef.current = master;
-          if (oldCtx) {
-            detachOldNodes(oldNodes);
-            updatePlayingPads({});
-            updatePausedPads({});
-            resetPlaylistPlaybackState();
-          }
-          setAudioCtx(ctx);
-          setMasterNodes(master);
-          setIsReady(true);
-          if (oldCtx) closeOldCtxDeferred(oldCtx);
-          return { ctx, master };
-        } catch (err) {
-          console.error('[T-PAD] AudioContext creation failed:', err);
-          if (ctx) {
-            try { ctx.onstatechange = null; } catch (e) {}
-            closeOldCtxDeferred(ctx);
-          }
-          if (oldCtx) {
-            detachOldNodes(oldNodes);
-            updatePlayingPads({});
-            updatePausedPads({});
-            resetPlaylistPlaybackState();
-            setAudioCtx(null);
-            setMasterNodes({ gain: null, analyserL: null, analyserR: null });
-            closeOldCtxDeferred(oldCtx);
-          }
-          return null;
-        }
-      }, [updatePlayingPads, updatePausedPads, resetPlaylistPlaybackState, showToast]);
-
-      const hydrateSavedData = useCallback(async (ctx) => {
-        if (hasHydratedRef.current || isHydratingRef.current) return;
-        if (!ctx || ctx.state === 'closed') {
-          setHydrationFailed(true);
-          setStorageIssue({
-            message: 'オーディオエンジンの初期化完了前に復元に失敗しました。「復元を再試行」からお試しください。',
-            code: 'READ_ERROR',
-            retryable: false
-          });
-          return;
-        }
-        isHydratingRef.current = true;
-        const savedMeta = safeLocalGet('tpad_pads_meta_v2', null);
-        if (!Array.isArray(savedMeta) || savedMeta.length === 0) {
-          hasHydratedRef.current = true;
-          isHydratingRef.current = false;
-          setHydrationFailed(false);
-          if (!safeStorage.isAvailable()) {
-            setStorageIssue({
-              message: 'IndexedDB が利用できない環境のため、音源は端末に永続保存されません（SAVE で .tsp 保管を推奨）',
-              code: 'UNAVAILABLE',
-              retryable: false
-            });
-          }
-          return;
-        }
-
-        const hasAnyAudio = savedMeta.some((m) => m && m.hasBlob);
-        const op = beginOperation(
-          'restore',
-          hasAnyAudio ? '保存済み音源を復元しています...' : '設定を復元しています...',
-          hasAnyAudio
-        );
-
-        const restored = generateInitialPads();
-        const nextPersistedSet = new Set();
-        const nextUnreadableMap = new Map();
-        const failedRestores = [];
-        let idbFatalRes = null;
-        let idbReadAborted = false;
-        let hasReadRetryTarget = false;
-        let unexpectedError = null;
-        let metaSyncedOk = true;
-        let didCommit = false;
-
-        try {
-          for (let i = 0; i < savedMeta.length && i < TOTAL_PADS; i++) {
-            if (!isCurrentOperation(op.id)) return;
-            const m = savedMeta[i];
-            if (!m) continue;
-            const pageIdx = Math.floor(i / PADS_PER_PAGE_MAX);
-            const slotNum = (i % PADS_PER_PAGE_MAX) + 1;
-            const pName = (pagesRef.current[pageIdx] && pagesRef.current[pageIdx].name) || `Page ${pageIdx + 1}`;
-            const slotLabel = `${pName} #${slotNum}`;
-            const padLabel = m.name || restored[i].name;
-            const prevDecodeFails = Number.isInteger(m.decodeFailCount) ? m.decodeFailCount : 0;
-
-            restored[i] = {
-              ...restored[i],
-              name: m.name || restored[i].name,
-              fileName: m.fileName || '',
-              duration: 0,
-              settings: { ...restored[i].settings, ...(m.settings || {}) }
-            };
-
-            if (m.hasBlob && ctx) {
-              if (idbReadAborted || ctx.state === 'closed') {
-                nextUnreadableMap.set(i, { duration: m.duration || 0, decodeFailCount: prevDecodeFails, reasonKind: 'read' });
-                hasReadRetryTarget = true;
-                failedRestores.push({
-                  slotLabel,
-                  name: padLabel,
-                  reason: ctx.state === 'closed' ? 'オーディオ出力閉鎖のため保留' : '端末ストレージ応答エラーのため保留'
-                });
-                continue;
-              }
-              const res = await safeStorage.getWithStatus(`padBlob_${i}`);
-              if (!isCurrentOperation(op.id)) return;
-              if (!res.ok) {
-                // Transient / fatal IndexedDB read error: keep hasBlob metadata so user can retry immediately or on next launch
-                nextUnreadableMap.set(i, { duration: m.duration || 0, decodeFailCount: prevDecodeFails, reasonKind: 'read' });
-                hasReadRetryTarget = true;
-                if (!idbFatalRes && res.fatal) idbFatalRes = res;
-                if (res.fatal) idbReadAborted = true;
-                failedRestores.push({
-                  slotLabel,
-                  name: padLabel,
-                  reason: res.message || '端末ストレージ読込エラー'
-                });
-                continue;
-              }
-              if (!res.value || typeof res.value.arrayBuffer !== 'function') {
-                failedRestores.push({
-                  slotLabel,
-                  name: padLabel,
-                  reason: '保存データが見つかりませんでした（削除済または消失）'
-                });
-                continue;
-              }
-              try {
-                const arr = await res.value.arrayBuffer();
-                if (ctx.state === 'closed') {
-                  nextUnreadableMap.set(i, { duration: m.duration || 0, decodeFailCount: prevDecodeFails, reasonKind: 'read' });
-                  hasReadRetryTarget = true;
-                  failedRestores.push({ slotLabel, name: padLabel, reason: 'オーディオ出力閉鎖のため保留' });
-                  continue;
-                }
-                const audioBuffer = await decodeAudioBuffer(ctx, arr);
-                if (!isCurrentOperation(op.id)) return;
-                restored[i].blob = res.value;
-                restored[i].buffer = audioBuffer;
-                restored[i].duration = audioBuffer.duration;
-                nextPersistedSet.add(i);
-              } catch (e) {
-                console.warn('[T-PAD] Restore skipped for pad', i, e);
-                if (ctx.state === 'closed') {
-                  nextUnreadableMap.set(i, { duration: m.duration || 0, decodeFailCount: prevDecodeFails, reasonKind: 'read' });
-                  hasReadRetryTarget = true;
-                  failedRestores.push({ slotLabel, name: padLabel, reason: 'オーディオ出力閉鎖のため保留' });
-                } else if (!shouldRetryPadDecode(e, prevDecodeFails)) {
-                  // Stop repeating boot error dialogs for permanently unreadable/corrupt blobs and free quota
-                  const delVersion = bumpPadStorageVersion(i);
-                  enqueuePadStorageTask(i, async () => {
-                    if ((padStorageVersionRef.current.get(i) || 0) !== delVersion) return;
-                    await safeStorage.del(`padBlob_${i}`);
-                  }).catch(() => {});
-                  failedRestores.push({
-                    slotLabel,
-                    name: padLabel,
-                    reason: 'デコード不能のため保存参照を解除しました（次回以降は表示されません）'
-                  });
-                } else {
-                  // Allow exactly one retry on next launch in case of a transient memory error
-                  nextUnreadableMap.set(i, {
-                    duration: m.duration || 0,
-                    decodeFailCount: prevDecodeFails + 1,
-                    reasonKind: 'decode'
-                  });
-                  failedRestores.push({
-                    slotLabel,
-                    name: padLabel,
-                    reason: 'デコードに失敗しました（次回起動時に1回だけ再試行します）'
-                  });
-                }
-              }
-            }
-          }
-
-          if (!isCurrentOperation(op.id)) return;
-          persistedBlobIdsRef.current = nextPersistedSet;
-          unreadableMetaFallbackRef.current = nextUnreadableMap;
-          hasHydratedRef.current = true;
-          didCommit = true;
-          setHydrationFailed(false);
-          padsRef.current = restored;
-          setPads(restored);
-          metaSyncedOk = syncPadsMeta(restored);
-        } catch (err) {
-          console.error('[T-PAD] Unexpected hydration error (saved metadata preserved):', err);
-          unexpectedError = err;
-          if (!didCommit) {
-            setHydrationFailed(true);
-          }
-        } finally {
-          isHydratingRef.current = false;
-          endOperation(op.id);
-        }
-
-        if (unexpectedError) {
-          setStorageIssue({
-            message: `保存データの復元中にエラーが発生しました（${unexpectedError.message || '不明なエラー'}）。「復元を再試行」からお試しください。`,
-            code: 'READ_ERROR',
-            retryable: false
-          });
-          setAlertInfo({
-            title: '保存済み音源の復元が中断されました',
-            message: '予期しないエラーのため復元処理を完了できませんでした（保存メタデータは保護されています）。\n上部バーの「復元を再試行」ボタンを押すか、バックアップ (.tsp) から復元してください。',
-            closeLabel: '閉じる',
-            danger: true
-          });
-          return;
-        }
-
-        if (idbFatalRes) {
-          reportStorageIssue(idbFatalRes, '保存済み音源の読み込みに失敗しました');
-        } else if (hasReadRetryTarget) {
-          setStorageIssue({
-            message: '一部の保存済み音源を読み込めませんでした。「復元を再試行」からお試しください。',
-            code: 'READ_ERROR',
-            retryable: false
-          });
-        }
-        if (failedRestores.length > 0 || !metaSyncedOk) {
-          const maxShow = 6;
-          const sections = [];
-          if (failedRestores.length > 0) {
-            const lines = failedRestores.slice(0, maxShow).map(
-              (f) => `・[${f.slotLabel}] ${f.name}（${f.reason}）`
-            );
-            const extra = failedRestores.length > maxShow ? `\n…ほか ${failedRestores.length - maxShow} 件` : '';
-            sections.push(`以下のパッドは端末データの欠損または読み込みエラーのため音声を復元できませんでした：\n${lines.join('\n')}${extra}`);
-          }
-          if (!metaSyncedOk) {
-            sections.push('※ 復元後の設定情報（localStorage）の保存にも失敗しました。再読込すると変更が失われるため SAVE (.tsp) を推奨します。');
-          }
-          sections.push('上部バーの「復元を再試行」か、該当パッドへの再読み込み / バックアップ (.tsp) からの復元をお試しください。');
-          setAlertInfo({
-            title: '一部の保存済み音源を復元できませんでした',
-            message: sections.join('\n\n'),
-            closeLabel: '閉じる',
-            danger: true
-          });
-        }
-      }, [beginOperation, isCurrentOperation, endOperation, bumpPadStorageVersion, enqueuePadStorageTask, reportStorageIssue, syncPadsMeta]);
-
-      const initAudio = useCallback(() => {
-        try {
-          const hadCtx = !!audioCtxRef.current;
-          const engine = ensureAudioEngine();
-          if (!engine) {
-            showToast('このブラウザは Web Audio API に対応していません', 'error');
-            return;
-          }
-          setIsReady(true);
-          if (!hadCtx && !hasHydratedRef.current) {
-            hydrateSavedData(engine.ctx);
-          }
-        } catch (err) {
-          showToast('オーディオエンジンの起動に失敗しました: ' + (err && err.message ? err.message : '不明なエラー'), 'error');
-        }
-      }, [ensureAudioEngine, hydrateSavedData, showToast]);
-
-      // =======================================================================
-      // Unified Web Audio Lifecycle State Machine (Single Stop / Release Owner)
+      // Unified Web Audio Node Release Owner (Declared before engine recovery)
       // =======================================================================
       const releaseAudioNode = useCallback((node, opts = {}) => {
         if (!node || node.phase === 'released') return false;
@@ -4573,6 +4343,338 @@
         return true;
       }, []);
 
+      // =======================================================================
+      // Audio Engine Lifecycle (Single-Step Atomic Epoch Swap & Teardown)
+      // =======================================================================
+      const teardownEngineInstance = useCallback((targetCtx, expectedEpoch = null) => {
+        if (targetCtx && audioCtxRef.current !== targetCtx) return false;
+        if (expectedEpoch !== null && audioEngineEpochRef.current !== expectedEpoch) return false;
+
+        audioEngineEpochRef.current += 1;
+        if (targetCtx) {
+          try { targetCtx.onstatechange = null; } catch (e) {}
+        }
+        const nodesToRelease = activeAudioNodes.current;
+        activeAudioNodes.current = {};
+        audioCtxRef.current = null;
+        masterNodesRef.current = { gain: null, analyserL: null, analyserR: null };
+
+        detachNodesSync(nodesToRelease, releaseAudioNode);
+        updatePlayingPads({});
+        updatePausedPads({});
+        resetPlaylistPlaybackState();
+        setAudioCtx(null);
+        setMasterNodes({ gain: null, analyserL: null, analyserR: null });
+
+        if (targetCtx && targetCtx.state !== 'closed') {
+          setTimeout(() => {
+            try {
+              if (targetCtx.state !== 'closed') targetCtx.close().catch(() => {});
+            } catch (e) {}
+          }, 0);
+        }
+        return true;
+      }, [releaseAudioNode, updatePlayingPads, updatePausedPads, resetPlaylistPlaybackState]);
+
+      const ensureAudioEngine = useCallback(() => {
+        const existingCtx = audioCtxRef.current;
+        const existingMaster = masterNodesRef.current;
+        if (existingCtx && existingCtx.state !== 'closed' && existingMaster && existingMaster.gain) {
+          if (existingCtx.state === 'suspended' || existingCtx.state === 'interrupted') {
+            existingCtx.resume().catch((err) => {
+              console.warn('[T-PAD] AudioContext resume failed:', err);
+            });
+          }
+          return {
+            ctx: existingCtx,
+            master: existingMaster,
+            epoch: audioEngineEpochRef.current,
+            recovered: false
+          };
+        }
+
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return null;
+
+        const oldCtx = existingCtx;
+        let newCtx = null;
+        let master = null;
+        try {
+          // Step 1: Build the complete replacement graph before touching any active state
+          newCtx = new AC();
+          const gain = newCtx.createGain();
+          gain.gain.value = 1.0;
+
+          const splitter = newCtx.createChannelSplitter(2);
+          const analyserL = newCtx.createAnalyser();
+          const analyserR = newCtx.createAnalyser();
+          analyserL.fftSize = 1024;
+          analyserR.fftSize = 1024;
+          analyserL.smoothingTimeConstant = 0.45;
+          analyserR.smoothingTimeConstant = 0.45;
+
+          gain.connect(newCtx.destination);
+          gain.connect(splitter);
+          splitter.connect(analyserL, 0);
+          splitter.connect(analyserR, 1);
+
+          master = { gain, analyserL, analyserR };
+        } catch (err) {
+          console.error('[T-PAD] AudioContext creation failed:', err);
+          if (newCtx && newCtx.state !== 'closed') {
+            setTimeout(() => {
+              try {
+                if (newCtx.state !== 'closed') newCtx.close().catch(() => {});
+              } catch (e) {}
+            }, 0);
+          }
+          if (oldCtx) {
+            teardownEngineInstance(oldCtx);
+          }
+          return null;
+        }
+
+        // Step 2: Single atomic epoch bump & ref swap (old callbacks/watchdogs immediately see epoch mismatch)
+        const myEpoch = ++audioEngineEpochRef.current;
+        const oldNodes = oldCtx ? activeAudioNodes.current : null;
+        if (oldCtx) {
+          try { oldCtx.onstatechange = null; } catch (e) {}
+          activeAudioNodes.current = {};
+        }
+
+        newCtx.onstatechange = () => {
+          if (newCtx.state === 'closed') {
+            if (teardownEngineInstance(newCtx, myEpoch)) {
+              showToast('オーディオ出力が閉じられました。パッドをタップすると再起動します', 'error', 5000);
+            }
+          }
+        };
+
+        audioCtxRef.current = newCtx;
+        masterNodesRef.current = master;
+
+        if (oldCtx) {
+          detachNodesSync(oldNodes, releaseAudioNode);
+          updatePlayingPads({});
+          updatePausedPads({});
+          resetPlaylistPlaybackState();
+          if (oldCtx.state !== 'closed') {
+            setTimeout(() => {
+              try {
+                if (oldCtx.state !== 'closed') oldCtx.close().catch(() => {});
+              } catch (e) {}
+            }, 0);
+          }
+        }
+
+        if (newCtx.state === 'suspended' || newCtx.state === 'interrupted') {
+          newCtx.resume().catch((err) => {
+            console.warn('[T-PAD] Initial AudioContext resume failed:', err);
+          });
+        }
+
+        setAudioCtx(newCtx);
+        setMasterNodes(master);
+        setIsReady(true);
+        return { ctx: newCtx, master, epoch: myEpoch, recovered: !!oldCtx };
+      }, [teardownEngineInstance, releaseAudioNode, updatePlayingPads, updatePausedPads, resetPlaylistPlaybackState, showToast]);
+
+      // =======================================================================
+      // Saved Data Hydration (Reports every outcome through applyHydrationOutcome)
+      // =======================================================================
+      const hydrateSavedData = useCallback(async (ctx) => {
+        if (hasHydratedRef.current || isHydratingRef.current) return;
+        if (!ctx || ctx.state === 'closed') {
+          applyHydrationOutcome({ failedBeforeCommit: true });
+          return;
+        }
+        isHydratingRef.current = true;
+        const savedMeta = safeLocalGet('tpad_pads_meta_v2', null);
+        if (!Array.isArray(savedMeta) || savedMeta.length === 0) {
+          hasHydratedRef.current = true;
+          isHydratingRef.current = false;
+          if (!safeStorage.isAvailable()) {
+            applyHydrationOutcome({
+              failedBeforeCommit: false,
+              fatalRes: createStorageResult({
+                ok: false,
+                kind: 'read',
+                severity: 'fatal',
+                code: 'UNAVAILABLE',
+                retryable: false,
+                message: 'IndexedDB が利用できない環境のため、音源は端末に永続保存されません'
+              }),
+              showAlertOnFailure: false
+            });
+            setStorageIssue({
+              message: 'IndexedDB が利用できない環境のため、音源は端末に永続保存されません（SAVE で .tsp 保管を推奨）',
+              code: 'UNAVAILABLE',
+              retryable: false
+            });
+          } else {
+            applyHydrationOutcome({ failedBeforeCommit: false, showAlertOnFailure: false });
+          }
+          return;
+        }
+
+        const hasAnyAudio = savedMeta.some((m) => m && m.hasBlob);
+        const op = beginOperation(
+          'restore',
+          hasAnyAudio ? '保存済み音源を復元しています...' : '設定を復元しています...',
+          hasAnyAudio
+        );
+
+        const restored = generateInitialPads();
+        const nextPersistedSet = new Set();
+        const nextUnreadableMap = new Map();
+        const failedRestores = [];
+        let idbFatalRes = null;
+        let idbReadAborted = false;
+        let unexpectedError = null;
+        let metaSyncedOk = true;
+        let didCommit = false;
+
+        try {
+          for (let i = 0; i < savedMeta.length && i < TOTAL_PADS; i++) {
+            if (!isCurrentOperation(op.id)) return;
+            const m = savedMeta[i];
+            if (!m) continue;
+            const pageIdx = Math.floor(i / PADS_PER_PAGE_MAX);
+            const slotNum = (i % PADS_PER_PAGE_MAX) + 1;
+            const pName = (pagesRef.current[pageIdx] && pagesRef.current[pageIdx].name) || `Page ${pageIdx + 1}`;
+            const slotLabel = `${pName} #${slotNum}`;
+            const padLabel = m.name || restored[i].name;
+            const prevDecodeFails = Number.isInteger(m.decodeFailCount) ? m.decodeFailCount : 0;
+
+            restored[i] = {
+              ...restored[i],
+              name: m.name || restored[i].name,
+              fileName: m.fileName || '',
+              duration: 0,
+              settings: { ...restored[i].settings, ...(m.settings || {}) }
+            };
+
+            if (m.hasBlob && ctx) {
+              if (idbReadAborted || ctx.state === 'closed') {
+                nextUnreadableMap.set(i, { duration: m.duration || 0, decodeFailCount: prevDecodeFails, reasonKind: 'read' });
+                failedRestores.push({
+                  slotLabel,
+                  name: padLabel,
+                  reason: ctx.state === 'closed' ? 'オーディオ出力閉鎖のため保留' : '端末ストレージ応答エラーのため保留'
+                });
+                continue;
+              }
+              const res = await safeStorage.getWithStatus(`padBlob_${i}`);
+              if (!isCurrentOperation(op.id)) return;
+              if (!res.ok) {
+                // Transient / fatal IndexedDB read error: keep hasBlob metadata so user can retry immediately or on next launch
+                nextUnreadableMap.set(i, { duration: m.duration || 0, decodeFailCount: prevDecodeFails, reasonKind: 'read' });
+                if (!idbFatalRes && res.fatal) idbFatalRes = res;
+                if (res.fatal) idbReadAborted = true;
+                failedRestores.push({
+                  slotLabel,
+                  name: padLabel,
+                  reason: res.message || '端末ストレージ読込エラー'
+                });
+                continue;
+              }
+              if (!res.value || typeof res.value.arrayBuffer !== 'function') {
+                failedRestores.push({
+                  slotLabel,
+                  name: padLabel,
+                  reason: '保存データが見つかりませんでした（削除済または消失）'
+                });
+                continue;
+              }
+              try {
+                const arr = await res.value.arrayBuffer();
+                if (ctx.state === 'closed') {
+                  nextUnreadableMap.set(i, { duration: m.duration || 0, decodeFailCount: prevDecodeFails, reasonKind: 'read' });
+                  failedRestores.push({ slotLabel, name: padLabel, reason: 'オーディオ出力閉鎖のため保留' });
+                  continue;
+                }
+                const audioBuffer = await decodeAudioBuffer(ctx, arr);
+                if (!isCurrentOperation(op.id)) return;
+                restored[i].blob = res.value;
+                restored[i].buffer = audioBuffer;
+                restored[i].duration = audioBuffer.duration;
+                nextPersistedSet.add(i);
+              } catch (e) {
+                console.warn('[T-PAD] Restore skipped for pad', i, e);
+                if (ctx.state === 'closed') {
+                  nextUnreadableMap.set(i, { duration: m.duration || 0, decodeFailCount: prevDecodeFails, reasonKind: 'read' });
+                  failedRestores.push({ slotLabel, name: padLabel, reason: 'オーディオ出力閉鎖のため保留' });
+                } else if (!shouldRetryPadDecode(e, prevDecodeFails)) {
+                  // Stop repeating boot error dialogs for permanently unreadable/corrupt blobs and free quota
+                  const delVersion = bumpPadStorageVersion(i);
+                  enqueuePadStorageTask(i, async () => {
+                    if ((padStorageVersionRef.current.get(i) || 0) !== delVersion) return;
+                    await safeStorage.del(`padBlob_${i}`);
+                  }).catch(() => {});
+                  failedRestores.push({
+                    slotLabel,
+                    name: padLabel,
+                    reason: 'デコード不能のため保存参照を解除しました（次回以降は表示されません）'
+                  });
+                } else {
+                  // Allow exactly one retry on next launch in case of a transient memory error
+                  nextUnreadableMap.set(i, {
+                    duration: m.duration || 0,
+                    decodeFailCount: prevDecodeFails + 1,
+                    reasonKind: 'decode'
+                  });
+                  failedRestores.push({
+                    slotLabel,
+                    name: padLabel,
+                    reason: 'デコードに失敗しました（次回起動時に1回だけ再試行します）'
+                  });
+                }
+              }
+            }
+          }
+
+          if (!isCurrentOperation(op.id)) return;
+          persistedBlobIdsRef.current = nextPersistedSet;
+          unreadableMetaFallbackRef.current = nextUnreadableMap;
+          hasHydratedRef.current = true;
+          didCommit = true;
+          padsRef.current = restored;
+          setPads(restored);
+          metaSyncedOk = syncPadsMeta(restored);
+        } catch (err) {
+          console.error('[T-PAD] Unexpected hydration error (saved metadata preserved):', err);
+          unexpectedError = err;
+        } finally {
+          isHydratingRef.current = false;
+          endOperation(op.id);
+        }
+
+        applyHydrationOutcome({
+          failedBeforeCommit: !!unexpectedError && !didCommit,
+          fatalRes: idbFatalRes,
+          unexpectedError,
+          metaSaved: metaSyncedOk,
+          failedRestores
+        });
+      }, [beginOperation, isCurrentOperation, endOperation, bumpPadStorageVersion, enqueuePadStorageTask, syncPadsMeta, applyHydrationOutcome]);
+
+      const initAudio = useCallback(() => {
+        try {
+          const hadCtx = !!audioCtxRef.current;
+          const engine = ensureAudioEngine();
+          if (!engine) {
+            showToast('このブラウザは Web Audio API に対応していません', 'error');
+            return;
+          }
+          setIsReady(true);
+          if (!hadCtx && !hasHydratedRef.current) {
+            hydrateSavedData(engine.ctx);
+          }
+        } catch (err) {
+          showToast('オーディオエンジンの起動に失敗しました: ' + (err && err.message ? err.message : '不明なエラー'), 'error');
+        }
+      }, [ensureAudioEngine, hydrateSavedData, showToast]);
+
       const cleanupPadNode = useCallback((padId, expectedToken = null, options = {}) => {
         const { clearPaused = true, resetPlaylistIfOwned = false } = options;
         const current = activeAudioNodes.current[padId];
@@ -4582,6 +4684,20 @@
           updatePlayingPads((prev) => {
             const entry = prev[padId];
             if (!entry || entry.token !== expectedToken) return prev;
+            const next = { ...prev };
+            delete next[padId];
+            return next;
+          });
+          return;
+        }
+
+        // Epoch guard: stale nodes from an older AudioContext must never disturb the new engine's paused/playlist state
+        if (current && current.engineEpoch !== undefined && current.engineEpoch !== audioEngineEpochRef.current) {
+          delete activeAudioNodes.current[padId];
+          releaseAudioNode(current, { mode: 'immediate' });
+          updatePlayingPads((prev) => {
+            const entry = prev[padId];
+            if (!entry || entry.token !== current.token) return prev;
             const next = { ...prev };
             delete next[padId];
             return next;
@@ -4636,11 +4752,9 @@
             clearTimeout(toastTimerRef.current);
             toastTimerRef.current = null;
           }
-          Object.keys(activeAudioNodes.current).forEach((idStr) => {
-            const node = activeAudioNodes.current[idStr];
-            if (node) releaseAudioNode(node, { mode: 'immediate' });
-          });
+          const nodesToRelease = activeAudioNodes.current;
           activeAudioNodes.current = {};
+          detachNodesSync(nodesToRelease, releaseAudioNode);
           const ctx = audioCtxRef.current;
           if (ctx) {
             try { ctx.onstatechange = null; } catch (e) {}
@@ -4663,6 +4777,11 @@
 
         // Token-scoped stop must never touch a replacement node or paused entry
         if (expectedToken !== null && (!node || node.token !== expectedToken)) {
+          return;
+        }
+
+        if (node && node.engineEpoch !== undefined && node.engineEpoch !== audioEngineEpochRef.current) {
+          cleanupPadNode(padId, node.token);
           return;
         }
 
@@ -4949,7 +5068,17 @@
       const pausePad = useCallback((padId) => {
         const node = activeAudioNodes.current[padId];
         const ctx = (node && node.ctx) || audioCtxRef.current;
-        if (!node || !ctx || ctx.state === 'closed' || node.isStopping || node.isPausing || node.phase !== 'active') return;
+        if (
+          !node ||
+          node.engineEpoch !== audioEngineEpochRef.current ||
+          !ctx ||
+          ctx.state === 'closed' ||
+          node.isStopping ||
+          node.isPausing ||
+          node.phase !== 'active'
+        ) {
+          return;
+        }
 
         const elapsed = Math.max(0, ctx.currentTime - node.startedAtCtx);
         const totalDur = Math.max(0.01, node.trimEndSec - node.trimStartSec);
@@ -5069,14 +5198,19 @@
         }
 
         const engine = engineOverride
-          ? (engineOverride.ctx && engineOverride.ctx.state !== 'closed' ? engineOverride : null)
+          ? (
+              engineOverride.epoch === audioEngineEpochRef.current &&
+              engineOverride.ctx &&
+              engineOverride.ctx.state !== 'closed'
+                ? engineOverride
+                : null
+            )
           : ensureAudioEngine();
         if (!engine || !engine.ctx || engine.ctx.state === 'closed') {
           showToast('オーディオエンジンを起動できませんでした', 'error');
           return false;
         }
-        const { ctx, master } = engine;
-        const nodeEpoch = audioEngineEpochRef.current;
+        const { ctx, master, epoch: nodeEpoch } = engine;
 
         const curMode = playbackModeRef.current;
         const curStart = startTransitionRef.current;
@@ -5341,17 +5475,20 @@
           if (!shouldLoop) {
             const scheduleWatchdog = (delayMs) => {
               nodeObj.fallbackTimer = setTimeout(() => {
+                const nodeCtx = nodeObj.ctx;
                 if (
                   nodeObj.endedHandled ||
                   nodeObj.isStopping ||
                   nodeObj.isPausing ||
                   nodeObj.phase !== 'active' ||
+                  !nodeCtx ||
+                  nodeCtx.state === 'closed' ||
                   nodeObj.engineEpoch !== audioEngineEpochRef.current ||
                   activeAudioNodes.current[padId] !== nodeObj
                 ) {
                   return;
                 }
-                const elapsed = ctx.currentTime - nodeObj.startedAtCtx;
+                const elapsed = nodeCtx.currentTime - nodeObj.startedAtCtx;
                 if (elapsed >= nodeObj.playDur - 0.05) {
                   handleNaturalEnd();
                 } else {
@@ -5384,7 +5521,9 @@
         return true;
       }, [ensureAudioEngine, showToast, stopPad, cleanupPadNode, releaseAudioNode, updatePlayingPads, updatePausedPads, isCurrentPlaylistSession, resetPlaylistPlaybackState]);
 
-      // Direct exact-index playlist runner (pre-validates audio engine & guarantees clean rollback on any failure)
+      // Two-Phase Atomic Playlist Runner:
+      // 1) Dry-run validate reducer chain -> 2) Start new audio node FIRST (leaving old audio untouched if start fails)
+      // 3) Atomically commit directly to 'playing' -> 4) Stop superseded old nodes & paused snapshots
       const playPlaylistExact = useCallback((targetIdx, existingSession = null, options = {}) => {
         const { resetOnFail = true } = options;
         const isNewSession = existingSession === null;
@@ -5408,91 +5547,79 @@
           return false;
         }
 
-        // Verify audio engine is alive BEFORE closing any prior session or cutting currently playing pads
+        // Ensure audio engine is healthy before computing session targets
         const engine = ensureAudioEngine();
         if (!engine || !engine.ctx || engine.ctx.state === 'closed') {
           showToast('オーディオエンジンを起動できませんでした', 'error');
           return false;
         }
 
-        const cleanupSpawnedForSession = (targetSession, targetUid) => {
+        const prevPb = playlistPlaybackRef.current;
+        if (!isNewSession && (prevPb.status === 'idle' || prevPb.sessionId !== existingSession)) {
+          return false;
+        }
+
+        const targetSession = isNewSession
+          ? Math.max(playlistSessionSeqRef.current, lastStartedPlaylistSessionRef.current) + 1
+          : existingSession;
+
+        const transitionActions = isNewSession
+          ? [
+              ...(prevPb.status !== 'idle'
+                ? [{ type: 'RESET', expectedSession: prevPb.sessionId, expectedUid: prevPb.activeUid }]
+                : []),
+              { type: 'START_SESSION', activeUid: entry.uid, sessionId: targetSession },
+              { type: 'MARK_PLAYING', expectedSession: targetSession, expectedUid: entry.uid }
+            ]
+          : [
+              { type: 'ADVANCE_SWITCH', activeUid: entry.uid, expectedSession: targetSession },
+              { type: 'MARK_PLAYING', expectedSession: targetSession, expectedUid: entry.uid }
+            ];
+
+        // Dry-run state machine check BEFORE spawning or stopping any audio node
+        const dryRun = runPlaylistTransitionChain(prevPb, transitionActions, lastStartedPlaylistSessionRef.current);
+        if (!dryRun.ok) {
+          return false;
+        }
+
+        // Snapshot superseded nodes/paused entries BEFORE starting the replacement node
+        const stopStandaloneActive = isNewSession && playbackModeRef.current === 'SWITCH';
+        const oldActiveTargets = isNewSession
+          ? Object.keys(activeAudioNodes.current).reduce((acc, k) => {
+              const id = parseInt(k, 10);
+              const node = activeAudioNodes.current[id];
+              if (node && (stopStandaloneActive || isPlaylistOwnedNode(node))) {
+                acc.push({ id, token: node.token });
+              }
+              return acc;
+            }, [])
+          : [];
+        const oldPausedTargets = isNewSession
+          ? Object.keys(pausedPadsRef.current).reduce((acc, k) => {
+              const id = parseInt(k, 10);
+              const pausedEntry = pausedPadsRef.current[id];
+              if (pausedEntry && isPlaylistOwnedPaused(pausedEntry)) {
+                acc.push({ id, entry: pausedEntry });
+              }
+              return acc;
+            }, [])
+          : [];
+
+        const cleanupSpawnedForSession = (sId, uid) => {
           Object.keys(activeAudioNodes.current).forEach((k) => {
             const id = parseInt(k, 10);
             const n = activeAudioNodes.current[id];
-            if (n && n.playlistSessionId === targetSession && n.playlistEntryUid === targetUid) {
-              cleanupPadNode(id, n.token, { clearPaused: true });
+            if (n && n.playlistSessionId === sId && n.playlistEntryUid === uid) {
+              cleanupPadNode(id, n.token, { clearPaused: false });
             }
           });
         };
 
-        let session;
-        if (isNewSession) {
-          // Phase A: Explicitly close any previous/stopping session before cutting old nodes
-          const prevPb = playlistPlaybackRef.current;
-          if (prevPb.status !== 'idle') {
-            const closed = resetPlaylistPlaybackState(prevPb.sessionId, prevPb.activeUid);
-            if (!closed) return false;
-          }
-
-          // Stop ALL playlist-owned active/paused entries; only stop standalone pads when MODE === 'SWITCH'
-          const stopStandaloneActive = playbackModeRef.current === 'SWITCH';
-          const activeTargets = [];
-          Object.keys(activeAudioNodes.current).forEach((k) => {
-            const id = parseInt(k, 10);
-            const node = activeAudioNodes.current[id];
-            if (node && (stopStandaloneActive || isPlaylistOwnedNode(node))) {
-              activeTargets.push({ id, token: node.token });
-            }
-          });
-          const pausedTargets = [];
-          Object.keys(pausedPadsRef.current).forEach((k) => {
-            const id = parseInt(k, 10);
-            const pausedEntry = pausedPadsRef.current[id];
-            if (pausedEntry && isPlaylistOwnedPaused(pausedEntry)) {
-              pausedTargets.push({ id, entry: pausedEntry });
-            }
-          });
-
-          activeTargets.forEach(({ id, token }) => {
-            stopPad(id, 'CUT', 0, { immediate: true, expectedToken: token });
-          });
-          if (pausedTargets.length > 0) {
-            updatePausedPads((prev) => {
-              let changed = false;
-              const next = { ...prev };
-              pausedTargets.forEach(({ id, entry: captured }) => {
-                if (next[id] === captured) {
-                  delete next[id];
-                  changed = true;
-                }
-              });
-              return changed ? next : prev;
-            });
-          }
-
-          // Phase B: Open a brand-new monotonic session strictly from 'idle'
-          if (playlistPlaybackRef.current.status !== 'idle') return false;
-          session = ++playlistSessionSeqRef.current;
-          const started = dispatchPlaylist({
-            type: 'START_SESSION',
-            activeUid: entry.uid,
-            sessionId: session
-          });
-          if (!started) return false;
-        } else {
-          session = existingSession;
-          const switched = dispatchPlaylist({
-            type: 'ADVANCE_SWITCH',
-            activeUid: entry.uid,
-            expectedSession: session
-          });
-          if (!switched) return false;
-        }
-
+        // Phase 1: Start the new audio node first (on failure, old playback and playlist state stay completely intact)
         let ok = false;
         try {
           ok = startPadPlayback(entry.padId, {
-            playlistSessionId: session,
+            playlistSessionId: targetSession,
             playlistEntryUid: entry.uid,
             ignoreMode: true,
             engineOverride: engine
@@ -5506,32 +5633,49 @@
         const hasValidOwnedNode = !!(
           ok &&
           spawnedNode &&
-          spawnedNode.playlistSessionId === session &&
+          spawnedNode.engineEpoch === engine.epoch &&
+          spawnedNode.playlistSessionId === targetSession &&
           spawnedNode.playlistEntryUid === entry.uid &&
-          isCurrentPlaylistSession(session) &&
-          playlistPlaybackRef.current.activeUid === entry.uid
+          playlistPlaybackRef.current === prevPb
         );
 
-        if (hasValidOwnedNode) {
-          const enteredPlaying = dispatchPlaylist({
-            type: 'MARK_PLAYING',
-            expectedSession: session,
-            expectedUid: entry.uid
-          });
-          if (!enteredPlaying) {
-            cleanupSpawnedForSession(session, entry.uid);
-            resetPlaylistPlaybackState(session, entry.uid);
-            return false;
+        if (!hasValidOwnedNode) {
+          cleanupSpawnedForSession(targetSession, entry.uid);
+          if (!isNewSession && resetOnFail) {
+            resetPlaylistPlaybackState(existingSession);
           }
-          return true;
+          return false;
         }
 
-        cleanupSpawnedForSession(session, entry.uid);
-        if (isNewSession || resetOnFail) {
-          resetPlaylistPlaybackState(session, entry.uid);
+        // Phase 2: Atomically commit directly to 'playing' (never exposes intermediate idle/switching state)
+        const committed = commitPlaylistChain(transitionActions);
+        if (!committed) {
+          cleanupPadNode(entry.padId, spawnedNode.token, { clearPaused: false });
+          return false;
         }
-        return false;
-      }, [isCurrentPlaylistSession, ensureAudioEngine, stopPad, startPadPlayback, cleanupPadNode, updatePausedPads, dispatchPlaylist, resetPlaylistPlaybackState, showToast]);
+
+        // Phase 3: Only AFTER new session is live & committed, silence superseded old nodes and paused entries
+        if (isNewSession) {
+          oldActiveTargets.forEach(({ id, token }) => {
+            if (id === entry.padId && token === spawnedNode.token) return;
+            stopPad(id, 'CUT', 0, { immediate: true, expectedToken: token });
+          });
+          if (oldPausedTargets.length > 0) {
+            updatePausedPads((prev) => {
+              let changed = false;
+              const next = { ...prev };
+              oldPausedTargets.forEach(({ id, entry: captured }) => {
+                if (next[id] === captured) {
+                  delete next[id];
+                  changed = true;
+                }
+              });
+              return changed ? next : prev;
+            });
+          }
+        }
+        return true;
+      }, [isCurrentPlaylistSession, ensureAudioEngine, stopPad, startPadPlayback, cleanupPadNode, updatePausedPads, commitPlaylistChain, resetPlaylistPlaybackState, showToast]);
 
       useEffect(() => {
         playPlaylistExactRef.current = playPlaylistExact;
@@ -5608,28 +5752,54 @@
           return;
         }
         if (pb.status === 'paused') {
-          const pState = pausedPadsRef.current[entry.padId];
           const resumeSession = pb.sessionId;
+          const resumeUid = entry.uid;
+          const pState = pausedPadsRef.current[entry.padId];
+          const engine = ensureAudioEngine();
+          if (!engine || !engine.ctx || engine.ctx.state === 'closed') {
+            showToast('オーディオエンジンを起動できませんでした', 'error');
+            return;
+          }
+          // If AudioContext recovery reset the old session, do not revive the stale sessionId
+          const pbNow = playlistPlaybackRef.current;
+          if (engine.recovered || pbNow.status !== 'paused' || pbNow.sessionId !== resumeSession || pbNow.activeUid !== resumeUid) {
+            if (engine.recovered) {
+              showToast('オーディオ出力を再起動しました。もう一度再生してください', 'info', 4000);
+            }
+            return;
+          }
+          const dryRun = runPlaylistTransitionChain(
+            pbNow,
+            [{ type: 'MARK_PLAYING', expectedSession: resumeSession, expectedUid: resumeUid }],
+            lastStartedPlaylistSessionRef.current
+          );
+          if (!dryRun.ok) return;
+
           const ok = startPadPlayback(entry.padId, {
             customOffsetSec: pState ? pState.offsetSec : null,
             isResume: true,
             playlistSessionId: resumeSession,
-            playlistEntryUid: entry.uid,
-            ignoreMode: true
+            playlistEntryUid: resumeUid,
+            ignoreMode: true,
+            engineOverride: engine
           });
-          if (ok) {
-            dispatchPlaylist({
+          const spawned = activeAudioNodes.current[entry.padId];
+          if (ok && spawned && spawned.playlistSessionId === resumeSession && spawned.playlistEntryUid === resumeUid) {
+            const committed = dispatchPlaylist({
               type: 'MARK_PLAYING',
               expectedSession: resumeSession,
-              expectedUid: entry.uid
+              expectedUid: resumeUid
             });
+            if (!committed) {
+              cleanupPadNode(entry.padId, spawned.token, { clearPaused: false });
+            }
           } else {
-            resetPlaylistPlaybackState(resumeSession, entry.uid);
+            resetPlaylistPlaybackState(resumeSession, resumeUid);
           }
         } else {
           pausePad(entry.padId);
         }
-      }, [startPadPlayback, pausePad, dispatchPlaylist, resetPlaylistPlaybackState]);
+      }, [ensureAudioEngine, startPadPlayback, cleanupPadNode, pausePad, dispatchPlaylist, resetPlaylistPlaybackState, showToast]);
 
       // =======================================================================
       // Pad File Upload, Rename, Volume, Swap, Delete, Retry Persist & Hydrate
@@ -5681,10 +5851,10 @@
           if (!isCurrentOperation(op.id) || saveRes.stale) return;
 
           if (saveRes.ok) {
-            if (saveRes.metaOk) {
-              if (!hydrationFailed && getUnpersistedPadIds(padsRef.current).length === 0 && getUnreadPadIds(padsRef.current).length === 0) {
-                setStorageIssue(null);
-              }
+            if (!hasHydratedRef.current) {
+              showToast(`「${baseName}」を読み込みました（復元未完了のため設定の自動保存は保留中です）`, 'info', 5500);
+            } else if (saveRes.metaOk) {
+              clearStorageIssueIfHealthy(padsRef.current);
               showToast(`「${baseName}」を読み込みました`, 'success');
             } else {
               showToast(`「${baseName}」を読み込みましたが、設定情報の保存に失敗しました`, 'error', 5500);
@@ -5704,7 +5874,7 @@
           if (fileInputRef.current) fileInputRef.current.value = '';
           endOperation(op.id);
         }
-      }, [isOperationBusy, ensureAudioEngine, beginOperation, isCurrentOperation, endOperation, cleanupPadNode, bumpPadStorageVersion, persistPadBlob, hydrationFailed, getUnpersistedPadIds, getUnreadPadIds, reportStorageIssue, showToast]);
+      }, [isOperationBusy, ensureAudioEngine, beginOperation, isCurrentOperation, endOperation, cleanupPadNode, bumpPadStorageVersion, persistPadBlob, clearStorageIssueIfHealthy, reportStorageIssue, showToast]);
 
       const updatePad = useCallback((padId, patch) => {
         const nextPads = padsRef.current.map((p) => (p.id === padId ? { ...p, ...patch } : p));
@@ -5720,7 +5890,13 @@
         setPads(nextPads);
         const node = activeAudioNodes.current[padId];
         const ctx = (node && node.ctx) || audioCtxRef.current;
-        if (typeof newSettings.volume === 'number' && node && ctx && ctx.state !== 'closed') {
+        if (
+          typeof newSettings.volume === 'number' &&
+          node &&
+          node.engineEpoch === audioEngineEpochRef.current &&
+          ctx &&
+          ctx.state !== 'closed'
+        ) {
           try {
             node.volGain.gain.setTargetAtTime(newSettings.volume, ctx.currentTime, 0.01);
           } catch (e) {}
@@ -5747,10 +5923,13 @@
           if (!isCurrentOperation(op.id) || delRes.stale) return;
 
           if (delRes.ok) {
-            if (!hydrationFailed && getUnpersistedPadIds(padsRef.current).length === 0 && getUnreadPadIds(padsRef.current).length === 0) {
-              setStorageIssue(null);
-            }
-            showToast('パッドを初期化しました', 'info');
+            clearStorageIssueIfHealthy(padsRef.current);
+            showToast(
+              hasHydratedRef.current
+                ? 'パッドを初期化しました'
+                : 'パッドを初期化しました（復元未完了のため設定の自動保存は保留中です）',
+              'info'
+            );
           } else {
             reportStorageIssue(delRes, '端末ストレージの更新に失敗しました');
             showToast('パッドを初期化しましたが、端末ストレージの削除に失敗しました', 'error', 5000);
@@ -5758,7 +5937,7 @@
         } finally {
           endOperation(op.id);
         }
-      }, [isOperationBusy, beginOperation, isCurrentOperation, endOperation, cleanupPadNode, bumpPadStorageVersion, commitPlaylistItems, editingPadId, removePadBlob, hydrationFailed, getUnpersistedPadIds, getUnreadPadIds, reportStorageIssue, showToast]);
+      }, [isOperationBusy, beginOperation, isCurrentOperation, endOperation, cleanupPadNode, bumpPadStorageVersion, commitPlaylistItems, editingPadId, removePadBlob, clearStorageIssueIfHealthy, reportStorageIssue, showToast]);
 
       const requestDeletePad = useCallback((padId) => {
         if (isOperationBusy(['import', 'restore', 'export', 'retryPersist', 'retryHydrate'])) {
@@ -5835,14 +6014,20 @@
           const okA = resA.stale || resA.ok;
           const okB = resB.stale || resB.ok;
           if (okA && okB) {
-            showToast('パッドの位置を入れ替えました', 'success');
+            clearStorageIssueIfHealthy(padsRef.current);
+            showToast(
+              hasHydratedRef.current
+                ? 'パッドの位置を入れ替えました'
+                : '位置を入れ替えました（復元未完了のため設定の自動保存は保留中です）',
+              hasHydratedRef.current ? 'success' : 'info'
+            );
           } else {
             const firstErr = !okA ? resA : resB;
             reportStorageIssue(firstErr, 'パッド入れ替えの端末保存に失敗しました');
             showToast('位置を入れ替えましたが、端末保存に失敗しました（SAVE で .tsp 保存を推奨）', 'error', 5500);
           }
         });
-      }, [isOperationBusy, swapSourceId, cleanupPadNode, bumpPadStorageVersion, commitPlaylistItems, persistPadBlob, removePadBlob, syncPadsMeta, reportStorageIssue, showToast]);
+      }, [isOperationBusy, swapSourceId, cleanupPadNode, bumpPadStorageVersion, commitPlaylistItems, persistPadBlob, removePadBlob, syncPadsMeta, clearStorageIssueIfHealthy, reportStorageIssue, showToast]);
 
       const triggerPad = useCallback((padId) => {
         if (isOperationBusy(['import', 'restore', 'retryHydrate'])) return;
@@ -5872,24 +6057,44 @@
           return;
         }
 
+        const engine = ensureAudioEngine();
+        if (!engine || !engine.ctx || engine.ctx.state === 'closed') {
+          showToast('オーディオエンジンを起動できませんでした', 'error');
+          return;
+        }
+
+        // Re-read paused state after ensureAudioEngine() in case recovery cleanly reset all old paused entries
         const pState = pausedPadsRef.current[padId];
-        if (pState) {
+        if (pState && !engine.recovered) {
           const curPb = playlistPlaybackRef.current;
           const isPlaylistOwned = curPb.status === 'paused' && isActivePlaylistOwner(pState, curPb);
+          if (isPlaylistOwned) {
+            const dryRun = runPlaylistTransitionChain(
+              curPb,
+              [{ type: 'MARK_PLAYING', expectedSession: pState.playlistSessionId, expectedUid: pState.playlistEntryUid }],
+              lastStartedPlaylistSessionRef.current
+            );
+            if (!dryRun.ok) return;
+          }
           const ok = startPadPlayback(padId, {
             customOffsetSec: pState.offsetSec,
             isResume: true,
             playlistSessionId: isPlaylistOwned ? pState.playlistSessionId : null,
             playlistEntryUid: isPlaylistOwned ? pState.playlistEntryUid : null,
-            ignoreMode: isPlaylistOwned
+            ignoreMode: isPlaylistOwned,
+            engineOverride: engine
           });
           if (isPlaylistOwned) {
-            if (ok) {
-              dispatchPlaylist({
+            const spawned = activeAudioNodes.current[padId];
+            if (ok && spawned && spawned.playlistSessionId === pState.playlistSessionId && spawned.playlistEntryUid === pState.playlistEntryUid) {
+              const committed = dispatchPlaylist({
                 type: 'MARK_PLAYING',
                 expectedSession: pState.playlistSessionId,
                 expectedUid: pState.playlistEntryUid
               });
+              if (!committed) {
+                cleanupPadNode(padId, spawned.token, { clearPaused: false });
+              }
             } else {
               resetPlaylistPlaybackState(pState.playlistSessionId, pState.playlistEntryUid);
             }
@@ -5897,8 +6102,8 @@
           return;
         }
 
-        startPadPlayback(padId);
-      }, [isOperationBusy, editMode, handleEditModePadTap, stopPad, startPadPlayback, dispatchPlaylist, resetPlaylistPlaybackState, showToast]);
+        startPadPlayback(padId, { engineOverride: engine });
+      }, [isOperationBusy, editMode, handleEditModePadTap, stopPad, ensureAudioEngine, startPadPlayback, cleanupPadNode, dispatchPlaylist, resetPlaylistPlaybackState, showToast]);
 
       const retryPersistUnpersisted = useCallback(async () => {
         if (isOperationBusy(['import', 'restore', 'export', 'retryPersist', 'retryHydrate'])) {
@@ -5907,7 +6112,7 @@
         }
         const targets = getUnpersistedPadIds(padsRef.current);
         if (targets.length === 0) {
-          if (!hydrationFailed && getUnreadPadIds(padsRef.current).length === 0) setStorageIssue(null);
+          clearStorageIssueIfHealthy(padsRef.current);
           showToast('すべての音源は端末に保存済みです', 'success');
           return;
         }
@@ -5933,7 +6138,7 @@
           const metaOk = syncPadsMeta(padsRef.current);
           const remaining = getUnpersistedPadIds(padsRef.current);
           if (remaining.length === 0 && metaOk) {
-            if (!hydrationFailed && getUnreadPadIds(padsRef.current).length === 0) setStorageIssue(null);
+            clearStorageIssueIfHealthy(padsRef.current);
             showToast(`${successCount}件の音源を端末に再保存しました`, 'success');
           } else if (firstFailRes) {
             reportStorageIssue(firstFailRes, '再保存に失敗しました');
@@ -5944,9 +6149,9 @@
         } finally {
           endOperation(op.id);
         }
-      }, [isOperationBusy, hydrationFailed, getUnpersistedPadIds, getUnreadPadIds, beginOperation, isCurrentOperation, updateOperationLabel, endOperation, bumpPadStorageVersion, persistPadBlob, syncPadsMeta, reportStorageIssue, showToast]);
+      }, [isOperationBusy, getUnpersistedPadIds, clearStorageIssueIfHealthy, beginOperation, isCurrentOperation, updateOperationLabel, endOperation, bumpPadStorageVersion, persistPadBlob, syncPadsMeta, reportStorageIssue, showToast]);
 
-      // Retry full boot hydration (if interrupted before commit) or unread IndexedDB blobs
+      // Retry full boot hydration (if interrupted before commit) or unread IndexedDB blobs through applyHydrationOutcome
       const retryHydrateUnreadPads = useCallback(async () => {
         if (isOperationBusy(['import', 'restore', 'export', 'retryPersist', 'retryHydrate'])) {
           showToast('別の処理が完了するまでお待ちください', 'info');
@@ -5964,7 +6169,7 @@
         const targets = getUnreadPadIds(padsRef.current);
         if (targets.length === 0) {
           refreshPersistenceState(padsRef.current);
-          if (!hydrationFailed && getUnpersistedPadIds(padsRef.current).length === 0) setStorageIssue(null);
+          clearStorageIssueIfHealthy(padsRef.current);
           showToast('読み込み保留の音源はありません', 'info');
           return;
         }
@@ -5972,6 +6177,7 @@
         let recoveredCount = 0;
         let failedCount = 0;
         let fatalRes = null;
+        let metaOk = true;
         try {
           for (let i = 0; i < targets.length; i++) {
             if (!isCurrentOperation(op.id)) break;
@@ -6037,27 +6243,27 @@
               }
             }
           }
-          const metaOk = syncPadsMeta(padsRef.current);
-          const remainingUnread = getUnreadPadIds(padsRef.current);
-          const remainingUnpersisted = getUnpersistedPadIds(padsRef.current);
-          if (remainingUnread.length === 0 && remainingUnpersisted.length === 0 && !hydrationFailed && metaOk) {
-            setStorageIssue(null);
-          } else if (fatalRes) {
-            reportStorageIssue(fatalRes, '再読込に失敗しました');
-          }
-          if (recoveredCount > 0 && remainingUnread.length === 0 && failedCount === 0) {
-            showToast(`${recoveredCount}件の音源を復元しました`, 'success');
-          } else if (recoveredCount > 0) {
-            showToast(`${recoveredCount}件復元（未復元残り: ${remainingUnread.length}件）`, 'info', 4500);
-          } else if (fatalRes) {
-            showToast('端末ストレージから音源を読み込めませんでした', 'error', 5000);
-          } else {
-            showToast(`復元に失敗しました（未復元: ${remainingUnread.length}件）`, 'error', 4500);
-          }
+          metaOk = syncPadsMeta(padsRef.current);
         } finally {
           endOperation(op.id);
         }
-      }, [isOperationBusy, hydrationFailed, hydrateSavedData, getUnreadPadIds, getUnpersistedPadIds, refreshPersistenceState, ensureAudioEngine, beginOperation, isCurrentOperation, updateOperationLabel, endOperation, bumpPadStorageVersion, enqueuePadStorageTask, syncPadsMeta, reportStorageIssue, showToast]);
+
+        const { remainingUnread } = applyHydrationOutcome({
+          failedBeforeCommit: false,
+          fatalRes,
+          metaSaved: metaOk,
+          showAlertOnFailure: false
+        });
+        if (recoveredCount > 0 && remainingUnread.length === 0 && failedCount === 0) {
+          showToast(`${recoveredCount}件の音源を復元しました`, 'success');
+        } else if (recoveredCount > 0) {
+          showToast(`${recoveredCount}件復元（未復元残り: ${remainingUnread.length}件）`, 'info', 4500);
+        } else if (fatalRes) {
+          showToast('端末ストレージから音源を読み込めませんでした', 'error', 5000);
+        } else {
+          showToast(`復元に失敗しました（未復元: ${remainingUnread.length}件）`, 'error', 4500);
+        }
+      }, [isOperationBusy, hydrateSavedData, getUnreadPadIds, refreshPersistenceState, clearStorageIssueIfHealthy, ensureAudioEngine, beginOperation, isCurrentOperation, updateOperationLabel, endOperation, bumpPadStorageVersion, enqueuePadStorageTask, syncPadsMeta, applyHydrationOutcome, showToast]);
 
       // =======================================================================
       // Clock & Scheduled Timer Auto-Trigger + Keyboard Shortcuts
@@ -6309,7 +6515,7 @@
 
           committed = true;
           hasHydratedRef.current = true;
-          setHydrationFailed(false);
+          setHydrationStateAtomic(Object.freeze({ status: 'ready', canRetry: false, message: null }));
           persistedBlobIdsRef.current = new Set();
           unreadableMetaFallbackRef.current.clear();
           padsRef.current = nextPads;
@@ -6399,8 +6605,8 @@
               message: persistenceAborted ? '保存処理が途中で中断されました' : '設定情報の保存エラー'
             });
             reportStorageIssue(failRes, 'プロジェクトの端末保存が不完全です');
-          } else if (safeStorage.isAvailable()) {
-            setStorageIssue(null);
+          } else {
+            clearStorageIssueIfHealthy(padsRef.current);
           }
         } catch (err) {
           console.error('[T-PAD] Import error (current session preserved):', err);
@@ -6683,6 +6889,24 @@
                     EDIT
                   </button>
 
+                  {/* Restore Retry Fallback Pill (Only shown if banner was dismissed while recovery is still available) */}
+                  {hydrationState.canRetry && !storageIssue && (
+                    <button
+                      type="button"
+                      onClick={retryHydrateUnreadPads}
+                      className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/60 text-xs font-bold text-emerald-200 transition shrink-0"
+                      title="未復元の保存済み音源を再読込します"
+                    >
+                      <Icon.Restart className="w-3.5 h-3.5" />
+                      復元を再試行
+                      {unreadPadIds.length > 0 && (
+                        <span className="px-1 rounded-full bg-black/30 font-mono text-[10px] leading-none">
+                          {unreadPadIds.length}
+                        </span>
+                      )}
+                    </button>
+                  )}
+
                   {/* SAVE (.tsp) */}
                   <button
                     type="button"
@@ -6942,7 +7166,7 @@
                 )}
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
-                {(unreadPadIds.length > 0 || hydrationFailed) && (
+                {hydrationState.canRetry && (
                   <button
                     type="button"
                     onClick={retryHydrateUnreadPads}
